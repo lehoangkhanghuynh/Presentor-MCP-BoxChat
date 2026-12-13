@@ -44,7 +44,7 @@ Director / Authorized Telegram Group
           |
   GitHub/GitLab, issue tracker, CI, isolated worktrees
 ```
-
+![alt text](image.png)
 ### Responsibilities
 
 - **Telegram bot:** Accept commands from an allowlisted group and users, send
