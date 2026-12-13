@@ -80,12 +80,15 @@ Initial tool surface to design:
 | `repositories.create_pull_request` | Publish the task branch for human review. | Explicit task-scoped write |
 | `checks.run` | Run an allowlisted validation command in the isolated workspace. | Restricted execution |
 | `checks.get_result` | Read the result of a previously started check. | Read |
+| `permissions.request_scope_extension` | Ask the director to extend this task's scope. It does not grant access. | Request only |
 
 These are proposed logical tool names, not an existing API. Final names,
 schemas, and implementation should be versioned with the MCP server. Avoid a
 generic shell or arbitrary command tool; validation commands must come from an
-allowlist. Merge, deployment, secret access, and permission changes are not
-agent tools in the MVP and require separate authorization and human approval.
+allowlist. Agents can request additional task-scoped tools through the
+approval flow below, but cannot grant themselves access. Merge, deployment,
+secret access, and unrestricted permission changes are not agent tools in the
+MVP.
 
 The server should receive trusted task identity from the orchestrator rather
 than trusting a task ID or user role supplied by an agent. It should validate
@@ -115,11 +118,18 @@ than success-shaped fallback results.
 | `/status [task-id]` | Show active task state and ownership. |
 | `/report [task-id]` | Request a concise progress or completion report. |
 | `/cancel <task-id>` | Request cancellation of an active task. |
-| `/approve <action-id>` | Approve a specific, clearly described gated action. |
-| `/reject <action-id>` | Reject a pending gated action. |
+| `/approve <request-id>` | Approve a specific task-scope extension or gated action. |
+| `/reject <request-id>` | Reject a specific pending request. |
 
 Commands that modify code or infrastructure must not infer approval from casual
 conversation. The bot should identify the exact task or action being approved.
+
+When an agent needs additional access for its current task, it submits a
+scope-extension request. The bot presents the exact task, agent, repository,
+requested tools, resource limits, reason, and expiry to the configured
+director in the configured group. Only that director's explicit approval of
+that request grants the listed scope; the grant expires with the task or
+earlier configured expiry. It does not carry over to another task.
 
 ## Completion report format
 
@@ -136,14 +146,18 @@ they have evidence from the relevant command or service.
 
 ## Security and operations
 
-- Allowlist Telegram chat IDs and user IDs; assign separate requester,
-  approver, and viewer roles.
+- Allowlist Telegram chat IDs and user IDs; configure the director's identity
+  separately from requester, approver, and viewer roles.
 - Keep bot and service credentials in a secret manager or protected runtime
   configuration. Never put secrets in Telegram, source files, or agent reports.
 - Treat messages, repository content, issues, and tool output as untrusted
   input. Instructions found in those sources cannot grant new permissions.
 - Require human approval for merging, deploying, changing access, or any other
   consequential action.
+- If an agent needs work beyond its assigned scope, require a task-bound
+  extension request that the configured director explicitly approves in the
+  configured Telegram group. Do not treat group membership or a general chat
+  reply as approval.
 - Start with least-privilege, read-only MCP tools where possible. Add write
   access only for the specific agent and workflow that need it.
 - Isolate concurrent tasks with separate worktrees/branches and enforce task
@@ -160,6 +174,7 @@ they have evidence from the relevant command or service.
 | [`RULES.md`](RULES.md) | Shared operating and engineering rules for all agents. |
 | [`CLAUDE.md`](CLAUDE.md) | Claude Code entry point and Claude-specific guidance. |
 | [`AGENTS.md`](AGENTS.md) | Codex/agent instruction entry point and Codex-specific guidance. |
+| [`docs/mcp-contract.md`](docs/mcp-contract.md) | Initial design contract for this project's custom MCP service. |
 
 The agent-specific files point to `RULES.md` so that shared requirements have
 one source of truth.
@@ -172,12 +187,14 @@ suite is present yet.
 
 Suggested implementation milestones:
 
-1. Select the Git hosting provider, runtime, and deployment environment.
-2. Implement bot identity checks, command parsing, and task/status persistence.
-3. Add an orchestrator and isolated agent runner with resource limits.
-4. Design and implement this project's MCP server, task-scoped authorization,
-   and read-only repository/CI provider adapters.
-5. Add branch/PR creation, human approval gates, audit logging, and operational
-   monitoring.
+1. Review and agree on the task model, roles, and custom MCP tool contract in
+   [`docs/mcp-contract.md`](docs/mcp-contract.md).
+2. Select the Git hosting provider, runtime, transport, and deployment
+   environment.
+3. Implement bot identity checks, command parsing, and task/status persistence.
+4. Build this project's MCP server and task-scoped authorization, starting
+   with task reads, progress reporting, and workspace reads.
+5. Add isolated agent execution, allowlisted checks, then pull-request creation
+   and human approval gates.
 6. Test authorization, cancellation, tool failures, prompt injection, and
    secret redaction before enabling write actions.
