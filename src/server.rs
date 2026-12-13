@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::context::{TaskContext, ValidatedTaskContext};
-use crate::storage::{StoreError, TaskStore};
+use crate::storage::{StoreError, TaskSnapshot, TaskStore, is_active_agent_task_status};
 
 const TASK_GET_TOOL: &str = "tasks.get";
 const TASK_PROGRESS_TOOL: &str = "tasks.report_progress";
@@ -38,26 +38,9 @@ impl TaskServer {
         description = "Read the task and repository scope bound to this MCP session."
     )]
     async fn get_task(&self) -> CallToolResult {
-        if let Some(error) = self.session_error(TASK_GET_TOOL) {
-            return error;
-        }
-
-        let snapshot = match self
-            .store
-            .task_snapshot(&self.context.task_id, &self.context.agent_id)
-            .await
-        {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => {
-                return tool_error(
-                    "STORAGE_ERROR",
-                    "The bound task is not in persistent storage.",
-                );
-            }
-            Err(error) => {
-                eprintln!("Could not read persistent task state: {error}");
-                return tool_error("STORAGE_ERROR", "Could not read persistent task state.");
-            }
+        let snapshot = match self.authorize_tool(TASK_GET_TOOL).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error,
         };
         let task = snapshot.task;
         let latest_progress = snapshot.latest_progress;
@@ -82,7 +65,7 @@ impl TaskServer {
         &self,
         Parameters(input): Parameters<ProgressInput>,
     ) -> CallToolResult {
-        if let Some(error) = self.session_error(TASK_PROGRESS_TOOL) {
+        if let Err(error) = self.authorize_tool(TASK_PROGRESS_TOOL).await {
             return error;
         }
         if let Err(message) = input.validate() {
@@ -128,33 +111,69 @@ impl TaskServer {
 impl ServerHandler for TaskServer {}
 
 impl TaskServer {
-    fn session_error(&self, tool_name: &str) -> Option<CallToolResult> {
+    async fn authorize_tool(&self, tool_name: &str) -> Result<TaskSnapshot, CallToolResult> {
         let now_unix = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
-            .map(|duration| duration.as_secs());
-        let Some(now_unix) = now_unix else {
-            return Some(tool_error(
-                "INTERNAL_ERROR",
-                "System clock could not be validated.",
-            ));
-        };
+            .map(|duration| duration.as_secs())
+            .ok_or_else(|| tool_error("INTERNAL_ERROR", "System clock could not be validated."))?;
 
         if self.context.expires_at_unix <= now_unix {
-            return Some(tool_error(
+            return Err(tool_error(
                 "SESSION_EXPIRED",
                 "The task-scoped MCP session has expired.",
             ));
         }
 
-        if !self.context.allows_tool(tool_name) {
-            return Some(tool_error(
+        let snapshot = match self
+            .store
+            .task_snapshot(&self.context.task_id, &self.context.agent_id)
+            .await
+        {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                return Err(tool_error(
+                    "STORAGE_ERROR",
+                    "The bound task is not in persistent storage.",
+                ));
+            }
+            Err(error) => {
+                eprintln!("Could not read persistent task state: {error}");
+                return Err(tool_error(
+                    "STORAGE_ERROR",
+                    "Could not read persistent task state.",
+                ));
+            }
+        };
+
+        if !is_active_agent_task_status(&snapshot.task.status) {
+            return Err(tool_error(
                 "NOT_AUTHORIZED",
-                "This tool is not allowed for the current task session.",
+                "The bound task is no longer active.",
             ));
         }
 
-        None
+        if self.context.allows_tool(tool_name) {
+            return Ok(snapshot);
+        }
+
+        let granted_tools = self
+            .store
+            .active_granted_tools(&self.context.task_id, &self.context.agent_id, now_unix)
+            .await
+            .map_err(|error| {
+                eprintln!("Could not verify active scope grants: {error}");
+                tool_error("STORAGE_ERROR", "Could not verify active scope grants.")
+            })?;
+
+        if granted_tools.iter().any(|granted| granted == tool_name) {
+            return Ok(snapshot);
+        }
+
+        Err(tool_error(
+            "NOT_AUTHORIZED",
+            "This tool is not allowed for the current task session.",
+        ))
     }
 }
 
@@ -371,6 +390,80 @@ mod tests {
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .as_deref(),
             Some("SESSION_EXPIRED")
+        );
+    }
+
+    #[tokio::test]
+    async fn honors_approved_scope_grant_and_revokes_on_cancel() {
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs();
+        let context = task_context(&[TASK_GET_TOOL], now + 3_600)
+            .validate_at(now)
+            .expect("context is valid");
+        let store = TaskStore::open_in_memory().await.expect("database opens");
+        let server = TaskServer::new(context, store.clone())
+            .await
+            .expect("task is registered");
+
+        let denied = server.report_progress(Parameters(valid_progress())).await;
+        assert_eq!(denied.is_error, Some(true));
+
+        store
+            .create_scope_extension_request(
+                crate::storage::NewScopeExtensionRequest {
+                    request_id: "req-srv-1".to_owned(),
+                    task_id: "task-123".to_owned(),
+                    agent_id: "agent-456".to_owned(),
+                    repository_id: "repo-1".to_owned(),
+                    workspace_id: "workspace-1".to_owned(),
+                    requested_tools: vec![TASK_PROGRESS_TOOL.to_owned()],
+                    resource_constraints: crate::storage::ResourceConstraints {
+                        repository_id: "repo-1".to_owned(),
+                        paths: vec![],
+                        check_ids: vec![],
+                    },
+                    reason: "Allow reporting progress.".to_owned(),
+                    expires_at_unix: now + 600,
+                    correlation_id: "corr-srv-1".to_owned(),
+                },
+                now,
+            )
+            .await
+            .expect("create request");
+
+        store
+            .approve_scope_extension(
+                "req-srv-1",
+                "grant-srv-1",
+                None,
+                999,
+                -1001,
+                600,
+                "corr-srv-2",
+                now,
+            )
+            .await
+            .expect("approve request");
+
+        let allowed = server.report_progress(Parameters(valid_progress())).await;
+        assert_ne!(allowed.is_error, Some(true));
+
+        store
+            .cancel_task("task-123", 100, "requester", -1001, "corr-srv-3", now)
+            .await
+            .expect("cancel task");
+
+        let denied_after_cancel = server.get_task().await;
+        assert_eq!(denied_after_cancel.is_error, Some(true));
+        assert_eq!(
+            denied_after_cancel
+                .structured_content
+                .and_then(|content| content.get("error_code").cloned())
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .as_deref(),
+            Some("NOT_AUTHORIZED")
         );
     }
 }

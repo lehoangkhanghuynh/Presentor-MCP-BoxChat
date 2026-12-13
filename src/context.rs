@@ -1,14 +1,14 @@
 use std::{fs, path::Path};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-const MAX_ID_LENGTH: usize = 128;
-const MAX_TITLE_LENGTH: usize = 300;
-const MAX_DESCRIPTION_LENGTH: usize = 5_000;
+pub(crate) const MAX_ID_LENGTH: usize = 128;
+pub(crate) const MAX_TITLE_LENGTH: usize = 300;
+pub(crate) const MAX_DESCRIPTION_LENGTH: usize = 5_000;
 const MAX_ACCEPTANCE_CRITERIA: usize = 50;
 const MAX_CRITERION_LENGTH: usize = 500;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TaskContext {
     pub schema_version: u32,
@@ -25,13 +25,24 @@ pub struct TaskContext {
     pub expires_at_unix: u64,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Assigned,
     Running,
     Blocked,
     ReadyForReview,
+}
+
+impl TaskStatus {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Self::Assigned => "assigned",
+            Self::Running => "running",
+            Self::Blocked => "blocked",
+            Self::ReadyForReview => "ready_for_review",
+        }
+    }
 }
 
 impl TaskContext {

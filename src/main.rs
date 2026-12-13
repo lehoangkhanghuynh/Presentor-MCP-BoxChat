@@ -1,14 +1,17 @@
 use std::{
     env,
     error::Error,
-    ffi::OsString,
     io,
     path::PathBuf,
     process,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use presentor_mcp_boxchat::{context::TaskContext, server::TaskServer, storage::TaskStore};
+use presentor_mcp_boxchat::{
+    context::TaskContext,
+    server::TaskServer,
+    storage::{TaskStore, database_path_from},
+};
 use rmcp::{ServiceExt, transport::stdio};
 
 #[tokio::main]
@@ -54,17 +57,6 @@ fn task_context_path_from(
     }
 }
 
-fn database_path_from(value: Option<OsString>) -> Result<PathBuf, io::Error> {
-    match value {
-        Some(path) if path.is_empty() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "PRESENTOR_MCP_DATABASE_PATH must not be empty",
-        )),
-        Some(path) => Ok(PathBuf::from(path)),
-        None => Ok(PathBuf::from("data").join("task-state.sqlite3")),
-    }
-}
-
 fn current_unix_time() -> Result<u64, io::Error> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -100,7 +92,7 @@ mod tests {
 
     #[test]
     fn rejects_an_empty_database_path() {
-        let error = database_path_from(Some(OsString::new()))
+        let error = database_path_from(Some(std::ffi::OsString::new()))
             .expect_err("an empty database path must fail");
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);

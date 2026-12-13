@@ -1,0 +1,71 @@
+use std::{env, error::Error, io, path::PathBuf, process, sync::Arc};
+
+use presentor_mcp_boxchat::{
+    bot_config::BotConfig,
+    orchestrator::Orchestrator,
+    storage::{TaskStore, database_path_from},
+    telegram::{ReqwestTelegramClient, TelegramBotRunner},
+};
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("Telegram orchestrator failed: {error}");
+        process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
+    let config_path = bot_config_path_from(env::args_os().skip(1))?;
+    let config = BotConfig::load(&config_path)?;
+    let bot_token = env::var("TELEGRAM_BOT_TOKEN").map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TELEGRAM_BOT_TOKEN environment variable is required",
+        )
+    })?;
+    let telegram_client = Arc::new(ReqwestTelegramClient::new(bot_token)?);
+    let database_path = database_path_from(env::var_os("PRESENTOR_MCP_DATABASE_PATH"))?;
+    let store = TaskStore::open(&database_path).await?;
+    let orchestrator = Arc::new(Orchestrator::new(config, store)?);
+    let runner = TelegramBotRunner::new(telegram_client, orchestrator);
+
+    eprintln!("Starting Telegram Bot & Orchestrator");
+    runner
+        .run_until_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+    Ok(())
+}
+
+fn bot_config_path_from(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<PathBuf, io::Error> {
+    let mut args = args.into_iter();
+    match (args.next(), args.next(), args.next()) {
+        (Some(flag), Some(path), None) if flag == "--config" => Ok(path.into()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: orchestrator --config <bot-config.json>",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_config_argument() {
+        let error = bot_config_path_from([]).expect_err("missing args must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn reads_config_argument() {
+        let path = bot_config_path_from(["--config".into(), "bot-config.json".into()])
+            .expect("valid args");
+        assert_eq!(path, PathBuf::from("bot-config.json"));
+    }
+}

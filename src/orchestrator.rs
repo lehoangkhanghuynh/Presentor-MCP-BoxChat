@@ -1,0 +1,841 @@
+use std::{
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    bot_config::BotConfig,
+    context::{TaskContext, TaskStatus},
+    gateway::{AuthorizedCommand, BotCommand, BotGateway, GatewayError, IncomingTelegramMessage},
+    storage::{
+        CancelTaskOutcome, NewAuditEvent, NewOrchestratedTask, NewScopeExtensionRequest,
+        OrchestratedTaskSummary, ResourceConstraints, ScopeExtensionRequestRecord, StoreError,
+        TaskStore,
+    },
+};
+
+const SUPPORTED_EXTENSION_TOOLS: &[&str] = &[
+    "tasks.get",
+    "tasks.report_progress",
+    "repositories.read_file",
+    "repositories.list_changes",
+    "repositories.create_pull_request",
+    "checks.run",
+    "checks.get_result",
+];
+
+const MAX_TITLE_SUMMARY_CHARS: usize = 80;
+const MAX_EXTENSION_REASON_CHARS: usize = 1_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundReply {
+    pub chat_id: i64,
+    pub reply_to_message_id: Option<i64>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScopeExtensionSubmission {
+    pub task_id: String,
+    pub agent_id: String,
+    pub repository_id: String,
+    pub workspace_id: String,
+    pub requested_tools: Vec<String>,
+    pub resource_constraints: ResourceConstraints,
+    pub reason: String,
+}
+
+pub struct Orchestrator {
+    config: BotConfig,
+    store: TaskStore,
+    sequence: AtomicU64,
+}
+
+impl Orchestrator {
+    pub fn new(config: BotConfig, store: TaskStore) -> Result<Self, Box<dyn std::error::Error>> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            store,
+            sequence: AtomicU64::new(1),
+        })
+    }
+
+    pub fn config(&self) -> &BotConfig {
+        &self.config
+    }
+
+    pub fn store(&self) -> &TaskStore {
+        &self.store
+    }
+
+    pub async fn handle_message(&self, message: &IncomingTelegramMessage) -> Option<OutboundReply> {
+        let now_unix = current_unix_time().unwrap_or(0);
+        match BotGateway::authorize_and_parse(&self.config, message) {
+            Ok(authorized) => Some(self.execute_command(authorized, now_unix).await),
+            Err(GatewayError::UnauthorizedChat) => {
+                let _ = self
+                    .store
+                    .record_audit_event(NewAuditEvent {
+                        correlation_id: self.next_id("corr", now_unix),
+                        task_id: None,
+                        agent_id: None,
+                        actor_user_id: Some(message.sender_user_id),
+                        actor_role: None,
+                        chat_id: Some(message.chat_id),
+                        event_type: "gateway.denied".to_owned(),
+                        resource_id: None,
+                        outcome: "denied".to_owned(),
+                        detail: Some("Chat is not in the allowlist".to_owned()),
+                        created_at_unix: now_unix,
+                    })
+                    .await;
+                None
+            }
+            Err(GatewayError::NotACommand) => None,
+            Err(
+                error @ (GatewayError::UnauthorizedUser | GatewayError::InsufficientRole { .. }),
+            ) => {
+                let _ = self
+                    .store
+                    .record_audit_event(NewAuditEvent {
+                        correlation_id: self.next_id("corr", now_unix),
+                        task_id: None,
+                        agent_id: None,
+                        actor_user_id: Some(message.sender_user_id),
+                        actor_role: self
+                            .config
+                            .role_label(message.chat_id, message.sender_user_id)
+                            .map(str::to_owned),
+                        chat_id: Some(message.chat_id),
+                        event_type: "gateway.denied".to_owned(),
+                        resource_id: None,
+                        outcome: "denied".to_owned(),
+                        detail: Some(error.to_string()),
+                        created_at_unix: now_unix,
+                    })
+                    .await;
+                Some(OutboundReply {
+                    chat_id: message.chat_id,
+                    reply_to_message_id: Some(message.message_id),
+                    text: format!("Access denied: {error}"),
+                })
+            }
+            Err(error) => Some(OutboundReply {
+                chat_id: message.chat_id,
+                reply_to_message_id: Some(message.message_id),
+                text: format!("Invalid command: {error}"),
+            }),
+        }
+    }
+
+    pub async fn submit_scope_extension_request(
+        &self,
+        submission: ScopeExtensionSubmission,
+    ) -> Result<ScopeExtensionRequestRecord, OrchestratorError> {
+        if submission.requested_tools.is_empty() {
+            return Err(OrchestratorError::InvalidRequest(
+                "at least one requested tool is required",
+            ));
+        }
+        if submission.reason.trim().is_empty()
+            || submission.reason.chars().count() > MAX_EXTENSION_REASON_CHARS
+        {
+            return Err(OrchestratorError::InvalidRequest(
+                "reason must be 1..=1,000 characters",
+            ));
+        }
+        if submission.resource_constraints.repository_id != submission.repository_id {
+            return Err(OrchestratorError::InvalidRequest(
+                "resource_constraints.repository_id must match the task repository",
+            ));
+        }
+        for tool in &submission.requested_tools {
+            if tool.contains('*') || !SUPPORTED_EXTENSION_TOOLS.contains(&tool.as_str()) {
+                return Err(OrchestratorError::InvalidRequest(
+                    "requested tool is unsupported or uses wildcards",
+                ));
+            }
+        }
+
+        let now_unix = current_unix_time().map_err(|_| OrchestratorError::ClockUnavailable)?;
+        let request_id = self.next_id("req", now_unix);
+        let correlation_id = self.next_id("corr", now_unix);
+        let expires_at_unix = now_unix.saturating_add(self.config.scope_request_ttl_seconds);
+
+        self.store
+            .create_scope_extension_request(
+                NewScopeExtensionRequest {
+                    request_id,
+                    task_id: submission.task_id,
+                    agent_id: submission.agent_id,
+                    repository_id: submission.repository_id,
+                    workspace_id: submission.workspace_id,
+                    requested_tools: submission.requested_tools,
+                    resource_constraints: submission.resource_constraints,
+                    reason: submission.reason,
+                    expires_at_unix,
+                    correlation_id,
+                },
+                now_unix,
+            )
+            .await
+            .map_err(OrchestratorError::Store)
+    }
+
+    pub fn format_scope_extension_prompt(request: &ScopeExtensionRequestRecord) -> String {
+        let paths = if request.resource_constraints.paths.is_empty() {
+            "(none)".to_owned()
+        } else {
+            request.resource_constraints.paths.join(", ")
+        };
+        let checks = if request.resource_constraints.check_ids.is_empty() {
+            "(none)".to_owned()
+        } else {
+            request.resource_constraints.check_ids.join(", ")
+        };
+
+        format!(
+            "Scope Extension Approval Required\n\
+             Request ID: {}\n\
+             Task ID: {}\n\
+             Agent ID: {}\n\
+             Repository: {}\n\
+             Workspace: {}\n\
+             Requested tools: {}\n\
+             Paths: {}\n\
+             Checks: {}\n\
+             Reason: {}\n\
+             Expires (unix): {}\n\n\
+             Director actions:\n\
+             /approve {}\n\
+             /approve {} tools=<comma-separated-subset>\n\
+             /reject {} <reason>",
+            request.request_id,
+            request.task_id,
+            request.agent_id,
+            request.repository_id,
+            request.workspace_id,
+            request.requested_tools.join(", "),
+            paths,
+            checks,
+            request.reason,
+            request.expires_at_unix,
+            request.request_id,
+            request.request_id,
+            request.request_id,
+        )
+    }
+
+    async fn execute_command(&self, authorized: AuthorizedCommand, now_unix: u64) -> OutboundReply {
+        let reply_text = match authorized.command {
+            BotCommand::Help => self.format_help(authorized.actor_role),
+            BotCommand::CreateTask {
+                repository_id,
+                description,
+            } => {
+                self.handle_create_task(
+                    authorized.chat_id,
+                    authorized.actor_user_id,
+                    repository_id,
+                    description,
+                    now_unix,
+                )
+                .await
+            }
+            BotCommand::Status { task_id } => self.handle_status(task_id).await,
+            BotCommand::Report { task_id } => self.handle_report(task_id).await,
+            BotCommand::Cancel { task_id } => {
+                self.handle_cancel(
+                    authorized.chat_id,
+                    authorized.actor_user_id,
+                    authorized.actor_role,
+                    &task_id,
+                    now_unix,
+                )
+                .await
+            }
+            BotCommand::Approve { request_id, tools } => {
+                self.handle_approve(
+                    authorized.chat_id,
+                    authorized.actor_user_id,
+                    &request_id,
+                    tools,
+                    now_unix,
+                )
+                .await
+            }
+            BotCommand::Reject { request_id, reason } => {
+                self.handle_reject(
+                    authorized.chat_id,
+                    authorized.actor_user_id,
+                    &request_id,
+                    reason,
+                    now_unix,
+                )
+                .await
+            }
+        };
+
+        OutboundReply {
+            chat_id: authorized.chat_id,
+            reply_to_message_id: Some(authorized.message_id),
+            text: reply_text,
+        }
+    }
+
+    fn format_help(&self, actor_role: &str) -> String {
+        format!(
+            "Presentor MCP BoxChat (your role: {actor_role})\n\
+             Commands:\n\
+             /task [repo=<repository_id>] <description> — Create a task\n\
+             /status [task-id] — View task status and ownership\n\
+             /report [task-id] — Request progress/completion summary\n\
+             /cancel <task-id> — Cancel an active task and revoke grants\n\
+             /approve <request-id> [tools=t1,t2] — Director approval in director group\n\
+             /reject <request-id> [reason] — Director rejection in director group"
+        )
+    }
+
+    async fn handle_create_task(
+        &self,
+        chat_id: i64,
+        actor_user_id: i64,
+        repository_id: Option<String>,
+        description: String,
+        now_unix: u64,
+    ) -> String {
+        let repository_id =
+            repository_id.unwrap_or_else(|| self.config.default_repository_id.clone());
+        if !self.config.is_repository_allowed(&repository_id) {
+            return format!(
+                "Task rejected: repository '{repository_id}' is not in allowed_repositories."
+            );
+        }
+
+        let task_id = self.next_id("task", now_unix);
+        let correlation_id = self.next_id("corr", now_unix);
+        let workspace_id = format!("ws-{task_id}");
+        let branch = format!("agent/{task_id}");
+        let title = summarize_title(&description);
+        let expires_at_unix = now_unix.saturating_add(self.config.task_ttl_seconds);
+        let agent_id = self.config.default_agent_id.clone();
+        let allowed_tools = self.config.default_allowed_tools.clone();
+        let acceptance_criteria = vec![
+            "Report meaningful progress updates through tasks.report_progress.".to_owned(),
+            "Leave task ready_for_review with validation summary and remaining risks.".to_owned(),
+        ];
+
+        let summary = match self
+            .store
+            .create_orchestrated_task(
+                NewOrchestratedTask {
+                    task_id: task_id.clone(),
+                    agent_id: agent_id.clone(),
+                    title: title.clone(),
+                    description: description.clone(),
+                    repository_id: repository_id.clone(),
+                    workspace_id: workspace_id.clone(),
+                    branch: branch.clone(),
+                    acceptance_criteria: acceptance_criteria.clone(),
+                    allowed_tools: allowed_tools.clone(),
+                    expires_at_unix,
+                    requested_by_user_id: actor_user_id,
+                    requested_chat_id: chat_id,
+                    correlation_id,
+                },
+                now_unix,
+            )
+            .await
+        {
+            Ok(summary) => summary,
+            Err(error) => return format!("Could not create task: {error}"),
+        };
+
+        let context_note = if let Some(dir) = &self.config.context_output_dir {
+            let context = TaskContext {
+                schema_version: 1,
+                task_id: summary.task.task_id.clone(),
+                agent_id: summary.task.agent_id.clone(),
+                status: TaskStatus::Assigned,
+                title: summary.task.title.clone(),
+                description: summary.task.description.clone(),
+                repository_id: summary.task.repository_id.clone(),
+                workspace_id: summary.task.workspace_id.clone(),
+                branch: summary.task.branch.clone(),
+                acceptance_criteria: summary.task.acceptance_criteria.clone(),
+                allowed_tools: summary.allowed_tools.clone(),
+                expires_at_unix: summary.expires_at_unix,
+            };
+            match write_task_context_file(dir, &context) {
+                Ok(()) => format!("\nContext file written for task {}.", summary.task.task_id),
+                Err(error) => {
+                    eprintln!("Failed to write task context file: {error}");
+                    "\nWarning: task recorded in SQLite, but context file write failed.".to_owned()
+                }
+            }
+        } else {
+            String::new()
+        };
+
+        format!(
+            "Task created\n\
+             Task ID: {}\n\
+             Status: {}\n\
+             Repository: {}\n\
+             Branch: {}\n\
+             Agent: {}\n\
+             Tools: {}\n\
+             Expires (unix): {}{}",
+            summary.task.task_id,
+            summary.task.status,
+            summary.task.repository_id,
+            summary.task.branch,
+            summary.task.agent_id,
+            summary.allowed_tools.join(", "),
+            summary.expires_at_unix,
+            context_note,
+        )
+    }
+
+    async fn handle_status(&self, task_id: Option<String>) -> String {
+        match task_id {
+            Some(task_id) => match self.store.get_task_for_orchestrator(&task_id).await {
+                Ok(Some(summary)) => format_task_status(&summary),
+                Ok(None) => format!("Task '{task_id}' was not found."),
+                Err(error) => format!("Could not read task status: {error}"),
+            },
+            None => match self.store.list_tasks_for_orchestrator(10).await {
+                Ok(tasks) if tasks.is_empty() => "No tasks recorded yet.".to_owned(),
+                Ok(tasks) => {
+                    let mut lines = vec![format!("Tasks (showing {}):", tasks.len())];
+                    for summary in tasks {
+                        lines.push(format!(
+                            "- {} | {} | repo: {} | agent: {} | grants: {} | pending: {}",
+                            summary.task.task_id,
+                            summary.task.status,
+                            summary.task.repository_id,
+                            summary.task.agent_id,
+                            summary.active_grants_count,
+                            summary.pending_requests_count
+                        ));
+                    }
+                    lines.join("\n")
+                }
+                Err(error) => format!("Could not list tasks: {error}"),
+            },
+        }
+    }
+
+    async fn handle_report(&self, task_id: Option<String>) -> String {
+        let summary = match task_id {
+            Some(task_id) => match self.store.get_task_for_orchestrator(&task_id).await {
+                Ok(Some(summary)) => summary,
+                Ok(None) => return format!("Task '{task_id}' was not found."),
+                Err(error) => return format!("Could not load task report: {error}"),
+            },
+            None => match self.store.list_tasks_for_orchestrator(1).await {
+                Ok(mut tasks) => match tasks.pop() {
+                    Some(summary) => summary,
+                    None => return "No tasks recorded yet.".to_owned(),
+                },
+                Err(error) => return format!("Could not load task report: {error}"),
+            },
+        };
+
+        let outcome = match &summary.latest_progress {
+            Some(progress) => progress.message.as_str(),
+            None => "No progress update reported by the assigned agent yet.",
+        };
+        let blocker = summary
+            .latest_progress
+            .as_ref()
+            .and_then(|progress| progress.blocker.as_deref())
+            .unwrap_or("None");
+        let next_step = match summary.task.status.as_str() {
+            "ready_for_review" => "Human review and pull-request decision required.",
+            "blocked" => "Resolve the reported blocker or approve/reject pending requests.",
+            "cancelled" => "Task was cancelled; no further agent action.",
+            "completed" => "Completed.",
+            _ => "Await agent progress update or validation checks.",
+        };
+
+        format!(
+            "Task Report: {}\n\
+             Outcome: {}\n\
+             Code reference: {} ({})\n\
+             Status: {} (agent: {}, active grants: {}, pending approvals: {})\n\
+             Risks or blockers: {}\n\
+             Next step: {}",
+            summary.task.task_id,
+            outcome,
+            summary.task.repository_id,
+            summary.task.branch,
+            summary.task.status,
+            summary.task.agent_id,
+            summary.active_grants_count,
+            summary.pending_requests_count,
+            blocker,
+            next_step
+        )
+    }
+
+    async fn handle_cancel(
+        &self,
+        chat_id: i64,
+        actor_user_id: i64,
+        actor_role: &str,
+        task_id: &str,
+        now_unix: u64,
+    ) -> String {
+        let correlation_id = self.next_id("corr", now_unix);
+        match self
+            .store
+            .cancel_task(
+                task_id,
+                actor_user_id,
+                actor_role,
+                chat_id,
+                &correlation_id,
+                now_unix,
+            )
+            .await
+        {
+            Ok(CancelTaskOutcome::Cancelled {
+                task_id,
+                revoked_grants,
+                revoked_requests,
+            }) => format!(
+                "Task '{task_id}' cancelled. Revoked {revoked_grants} active grant(s) and {revoked_requests} pending request(s)."
+            ),
+            Ok(CancelTaskOutcome::AlreadyTerminal { task_id, status }) => {
+                format!("Task '{task_id}' is already in terminal state '{status}'.")
+            }
+            Ok(CancelTaskOutcome::NotFound) => format!("Task '{task_id}' was not found."),
+            Err(error) => format!("Could not cancel task '{task_id}': {error}"),
+        }
+    }
+
+    async fn handle_approve(
+        &self,
+        chat_id: i64,
+        actor_user_id: i64,
+        request_id: &str,
+        tools: Option<Vec<String>>,
+        now_unix: u64,
+    ) -> String {
+        if !self.config.is_director(chat_id, actor_user_id) {
+            return "Approval denied: only the configured director in the director group may approve scope extensions."
+                .to_owned();
+        }
+        let grant_id = self.next_id("grant", now_unix);
+        let correlation_id = self.next_id("corr", now_unix);
+        match self
+            .store
+            .approve_scope_extension(
+                request_id,
+                &grant_id,
+                tools,
+                actor_user_id,
+                chat_id,
+                self.config.scope_extension_ttl_seconds,
+                &correlation_id,
+                now_unix,
+            )
+            .await
+        {
+            Ok(grant) => format!(
+                "Scope extension approved\n\
+                 Request ID: {}\n\
+                 Grant ID: {}\n\
+                 Task ID: {}\n\
+                 Agent ID: {}\n\
+                 Repository: {}\n\
+                 Granted tools: {}\n\
+                 Expires (unix): {}",
+                grant.request_id,
+                grant.grant_id,
+                grant.task_id,
+                grant.agent_id,
+                grant.repository_id,
+                grant.granted_tools.join(", "),
+                grant.expires_at_unix
+            ),
+            Err(error) => format!("Could not approve request '{request_id}': {error}"),
+        }
+    }
+
+    async fn handle_reject(
+        &self,
+        chat_id: i64,
+        actor_user_id: i64,
+        request_id: &str,
+        reason: Option<String>,
+        now_unix: u64,
+    ) -> String {
+        if !self.config.is_director(chat_id, actor_user_id) {
+            return "Rejection denied: only the configured director in the director group may reject scope extensions."
+                .to_owned();
+        }
+        let correlation_id = self.next_id("corr", now_unix);
+        match self
+            .store
+            .reject_scope_extension(
+                request_id,
+                reason,
+                actor_user_id,
+                chat_id,
+                &correlation_id,
+                now_unix,
+            )
+            .await
+        {
+            Ok(record) => format!(
+                "Scope extension rejected: {} (task {}, status {})",
+                record.request_id, record.task_id, record.status
+            ),
+            Err(error) => format!("Could not reject request '{request_id}': {error}"),
+        }
+    }
+
+    fn next_id(&self, prefix: &str, now_unix: u64) -> String {
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}-{now_unix}-{seq}")
+    }
+}
+
+#[derive(Debug)]
+pub enum OrchestratorError {
+    InvalidRequest(&'static str),
+    ClockUnavailable,
+    Store(StoreError),
+}
+
+impl std::fmt::Display for OrchestratorError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRequest(message) => formatter.write_str(message),
+            Self::ClockUnavailable => formatter.write_str("system clock unavailable"),
+            Self::Store(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for OrchestratorError {}
+
+fn format_task_status(summary: &OrchestratedTaskSummary) -> String {
+    let progress_line = match &summary.latest_progress {
+        Some(progress) => format!(
+            "Latest progress ({}): {}",
+            progress.status, progress.message
+        ),
+        None => "Latest progress: none yet".to_owned(),
+    };
+    format!(
+        "Task: {}\n\
+         Title: {}\n\
+         Status: {}\n\
+         Repository: {} (branch: {})\n\
+         Agent: {}\n\
+         Base tools: {}\n\
+         Active scope grants: {} | Pending requests: {}\n\
+         Expires (unix): {}\n\
+         {}",
+        summary.task.task_id,
+        summary.task.title,
+        summary.task.status,
+        summary.task.repository_id,
+        summary.task.branch,
+        summary.task.agent_id,
+        summary.allowed_tools.join(", "),
+        summary.active_grants_count,
+        summary.pending_requests_count,
+        summary.expires_at_unix,
+        progress_line
+    )
+}
+
+fn summarize_title(description: &str) -> String {
+    let first_line = description.lines().next().unwrap_or(description).trim();
+    let mut title = String::new();
+    for ch in first_line.chars().take(MAX_TITLE_SUMMARY_CHARS) {
+        title.push(ch);
+    }
+    if first_line.chars().count() > MAX_TITLE_SUMMARY_CHARS {
+        title.push_str("...");
+    }
+    title
+}
+
+fn write_task_context_file(dir: &Path, context: &TaskContext) -> Result<(), std::io::Error> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{}.context.json", context.task_id));
+    let json = serde_json::to_string_pretty(context)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    fs::write(path, json)
+}
+
+fn current_unix_time() -> Result<u64, std::io::Error> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|error| std::io::Error::other(format!("system clock before Unix epoch: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot_config::{
+        DEFAULT_SCOPE_EXTENSION_TTL_SECONDS, DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
+        DEFAULT_TASK_TTL_SECONDS,
+    };
+
+    fn test_config() -> BotConfig {
+        BotConfig {
+            schema_version: 1,
+            allowed_chat_ids: vec![-1001, -1002],
+            director_chat_id: -1001,
+            director_user_id: 10,
+            approver_user_ids: vec![20],
+            requester_user_ids: vec![30],
+            viewer_user_ids: vec![40],
+            default_repository_id: "company/app".to_owned(),
+            allowed_repositories: vec!["company/app".to_owned()],
+            default_agent_id: "agent-1".to_owned(),
+            default_allowed_tools: vec!["tasks.get".to_owned(), "tasks.report_progress".to_owned()],
+            task_ttl_seconds: DEFAULT_TASK_TTL_SECONDS,
+            scope_extension_ttl_seconds: DEFAULT_SCOPE_EXTENSION_TTL_SECONDS,
+            scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
+            context_output_dir: None,
+        }
+    }
+
+    fn msg(chat_id: i64, user_id: i64, text: &str) -> IncomingTelegramMessage {
+        IncomingTelegramMessage {
+            update_id: 1,
+            message_id: 2,
+            chat_id,
+            sender_user_id: user_id,
+            text: text.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn end_to_end_task_creation_status_scope_approval_and_cancel() {
+        let store = TaskStore::open_in_memory().await.expect("open db");
+        let orchestrator =
+            Orchestrator::new(test_config(), store.clone()).expect("init orchestrator");
+
+        let denied = orchestrator
+            .handle_message(&msg(-9999, 30, "/task Unauthorized chat"))
+            .await;
+        assert!(denied.is_none());
+
+        let created = orchestrator
+            .handle_message(&msg(-1001, 30, "/task Fix expired login token"))
+            .await
+            .expect("requester receives reply");
+        assert!(created.text.contains("Task created"));
+
+        let tasks = store
+            .list_tasks_for_orchestrator(5)
+            .await
+            .expect("list tasks");
+        assert_eq!(tasks.len(), 1);
+        let task_id = tasks[0].task.task_id.clone();
+
+        let status = orchestrator
+            .handle_message(&msg(-1002, 40, &format!("/status {task_id}")))
+            .await
+            .expect("viewer receives status");
+        assert!(status.text.contains("Fix expired login token"));
+
+        let req = orchestrator
+            .submit_scope_extension_request(ScopeExtensionSubmission {
+                task_id: task_id.clone(),
+                agent_id: "agent-1".to_owned(),
+                repository_id: "company/app".to_owned(),
+                workspace_id: format!("ws-{task_id}"),
+                requested_tools: vec!["repositories.read_file".to_owned(), "checks.run".to_owned()],
+                resource_constraints: ResourceConstraints {
+                    repository_id: "company/app".to_owned(),
+                    paths: vec!["src/auth.rs".to_owned()],
+                    check_ids: vec!["unit-tests".to_owned()],
+                },
+                reason: "Need auth file and unit test run.".to_owned(),
+            })
+            .await
+            .expect("submit scope request");
+
+        let wrong_actor_approve = orchestrator
+            .handle_message(&msg(-1001, 30, &format!("/approve {}", req.request_id)))
+            .await
+            .expect("denial reply");
+        assert!(wrong_actor_approve.text.contains("Access denied"));
+
+        let wrong_chat_approve = orchestrator
+            .handle_message(&msg(-1002, 10, &format!("/approve {}", req.request_id)))
+            .await
+            .expect("denial reply");
+        assert!(wrong_chat_approve.text.contains("Access denied"));
+
+        let approved = orchestrator
+            .handle_message(&msg(
+                -1001,
+                10,
+                &format!("/approve {} tools=repositories.read_file", req.request_id),
+            ))
+            .await
+            .expect("director approval reply");
+        assert!(approved.text.contains("Scope extension approved"));
+        assert!(approved.text.contains("repositories.read_file"));
+
+        let now = current_unix_time().expect("system clock");
+        let granted = store
+            .active_granted_tools(&task_id, "agent-1", now)
+            .await
+            .expect("query active grants");
+        assert_eq!(granted, vec!["repositories.read_file"]);
+
+        let cancelled = orchestrator
+            .handle_message(&msg(-1001, 30, &format!("/cancel {task_id}")))
+            .await
+            .expect("cancel reply");
+        assert!(cancelled.text.contains("cancelled"));
+        assert!(cancelled.text.contains("Revoked 1 active grant"));
+    }
+
+    #[tokio::test]
+    async fn rejects_disallowed_repository_and_wildcard_scope_requests() {
+        let store = TaskStore::open_in_memory().await.expect("open db");
+        let orchestrator = Orchestrator::new(test_config(), store).expect("init orchestrator");
+
+        let reply = orchestrator
+            .handle_message(&msg(-1001, 30, "/task repo=other/secret Steal code"))
+            .await
+            .expect("rejection reply");
+        assert!(reply.text.contains("not in allowed_repositories"));
+
+        let invalid_req = orchestrator
+            .submit_scope_extension_request(ScopeExtensionSubmission {
+                task_id: "task-none".to_owned(),
+                agent_id: "agent-1".to_owned(),
+                repository_id: "company/app".to_owned(),
+                workspace_id: "ws-1".to_owned(),
+                requested_tools: vec!["*".to_owned()],
+                resource_constraints: ResourceConstraints {
+                    repository_id: "company/app".to_owned(),
+                    paths: vec![],
+                    check_ids: vec![],
+                },
+                reason: "Wildcard".to_owned(),
+            })
+            .await;
+        assert!(matches!(
+            invalid_req,
+            Err(OrchestratorError::InvalidRequest(_))
+        ));
+    }
+}
