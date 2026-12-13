@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "allowed_chat_ids": [-1001234567890],
+  "community_chat_ids": [],
+  "director_chat_id": -1001234567890,
+  "director_user_id": 100000001,
+  "approver_user_ids": [100000002],
+  "requester_user_ids": [100000003],
+  "viewer_user_ids": [100000004],
+  "default_repository_id": "company/example-repository",
+  "allowed_repositories": ["company/example-repository"],
+  "default_agent_id": "agent-example-001",
+  "default_allowed_tools": [
+    "tasks.get",
+    "tasks.report_progress"
+  ],
+  "task_ttl_seconds": 14400,
+  "scope_extension_ttl_seconds": 3600,
+  "scope_request_ttl_seconds": 3600,
+  "context_output_dir": "run/task-contexts",
+  "repo_root": ".",
+  "gemini_model": "gemini-2.5-flash",
+  "ask_cooldown_seconds": 20
+}

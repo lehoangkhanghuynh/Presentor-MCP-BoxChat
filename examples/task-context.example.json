@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "task_id": "task-example-001",
+  "agent_id": "agent-example-001",
+  "status": "running",
+  "title": "Implement task reporting",
+  "description": "Add the first task-scoped MCP tools.",
+  "repository_id": "company/example-repository",
+  "workspace_id": "workspace-example-001",
+  "branch": "agent/task-example-001",
+  "acceptance_criteria": [
+    "Task context is available through tasks.get.",
+    "Progress updates are validated."
+  ],
+  "allowed_tools": [
+    "tasks.get",
+    "tasks.report_progress"
+  ],
+  "expires_at_unix": 1893456000
+}

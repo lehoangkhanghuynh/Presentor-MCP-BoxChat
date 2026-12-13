@@ -1,0 +1,397 @@
+# Custom MCP Contract
+
+**Status:** Initial design  
+**Scope:** First version of the MCP interface owned by this project  
+**Implementation:** Rust stdio prototype; `tasks.get` and
+`tasks.report_progress` implemented with bounded SQLite persistence; remaining
+tools not implemented
+
+This document defines the first tool contract for the project's own MCP
+service. It does not configure or depend on an MCP server from another
+repository. The MCP protocol is the agent-to-tool interface; task authorization,
+repository access, and provider integrations are implemented and operated by
+this system. The implementation uses the Rust MCP SDK only for protocol
+handling; tool behavior and authorization belong to this project.
+
+## 1. Design goals
+
+- Give an agent only the tools and data needed for its assigned task.
+- Bind every tool call to one authenticated task and isolated workspace.
+- Keep Git-provider and CI credentials inside trusted service adapters.
+- Make reads, progress reporting, validation, and review handoff explicit.
+- Return clear errors and auditable outcomes; never fabricate success.
+- Keep tool contracts independent of the runtime and Git provider.
+
+## 2. Components and trust boundary
+
+```text
+Telegram Bot -> Orchestrator -> Agent Runner -> Project MCP Service
+                    |               |                 |
+               Task record     Isolated workspace   Provider adapters
+                                                      |          |
+                                                 Git provider    CI
+```
+
+- The **Telegram bot** authenticates the configured chat and sender before
+  accepting management commands.
+- The **orchestrator** creates tasks, determines permissions, and assigns an
+  agent.
+- The **agent runner** starts an agent with a task-scoped identity and isolated
+  workspace. The agent edits code only inside that workspace using its
+  runner-provided workspace access; MCP does not expose a generic file-write
+  or shell tool.
+- The **project MCP service** authenticates that identity, authorizes each
+  tool, validates inputs, and calls project-owned adapters.
+- **Provider adapters** use service-held credentials to access Git hosting and
+  CI. Those credentials are never passed to agents.
+
+The MCP service must obtain identity and permissions from a trusted runner or
+orchestrator-authenticated session. A tool argument such as `task_id`,
+`user_id`, `role`, or `repository` is not proof of authorization. The agent
+cannot expand its permissions by changing tool arguments.
+
+## 3. Task context and lifecycle
+
+Each agent session is bound to:
+
+| Context field | Meaning |
+| --- | --- |
+| `task_id` | The single task this session may act on. |
+| `agent_id` | The agent identity for audit and authorization. |
+| `status` | The current task state supplied by the orchestrator. |
+| `repository_id` | The repository authorized for this task. |
+| `workspace_id` | The isolated checkout/worktree for this task. |
+| `allowed_tools` | Server-derived tool permissions for the session. |
+| `active_scope_grants` | Approved, task-bound extensions to the default tool scope. |
+| `expires_at` | Session expiry; expired sessions must be rejected. |
+
+This context is established outside tool input and must not be agent-editable.
+The exact authentication mechanism is a later deployment decision.
+
+The first prototype uses stdio transport. A trusted runner must launch one
+process per task and supply its context file outside the agent's writable
+workspace. The prototype does not expose a network listener or authenticate
+remote clients.
+
+Recommended task states:
+
+```text
+queued -> assigned -> running -> ready_for_review -> completed
+                    |     |               |
+                    |     +-> blocked     +-> running (changes requested)
+                    +-> cancelled
+                    +-> failed
+```
+
+Only the orchestrator or an authorized human may create, assign, cancel, or
+complete a task. An agent may report `running`, `blocked`, or
+`ready_for_review`; it cannot mark its own task completed. The orchestrator
+records a task as completed only after the configured review/acceptance
+condition is satisfied.
+
+## 4. Initial tool catalog
+
+The names and schemas below are proposed project-owned tool contracts. They
+should be versioned and validated against the MCP SDK. The first prototype
+implements only `tasks.get` and `tasks.report_progress`.
+
+### `tasks.get`
+
+Return the current session's task. No task identifier is accepted from the
+agent.
+
+Input:
+
+```json
+{}
+```
+
+Output fields:
+
+```json
+{
+  "task_id": "task identifier",
+  "title": "short task title",
+  "description": "approved task description",
+  "status": "running",
+  "repository_id": "authorized repository",
+  "workspace_id": "isolated workspace",
+  "branch": "task branch",
+  "acceptance_criteria": ["observable completion condition"],
+  "latest_progress": {
+    "status": "running",
+    "message": "Implemented the input validation.",
+    "reported_at_unix": 1893450000,
+    "durability": "sqlite"
+  }
+}
+```
+
+Return only fields required to perform the task. Do not include secrets or
+unrelated users' data.
+
+### `tasks.report_progress`
+
+Record a progress update for the current task.
+
+Input:
+
+```json
+{
+  "status": "running",
+  "message": "Implemented the input validation; running the focused tests.",
+  "blocker": null
+}
+```
+
+Rules:
+
+- `status` is `running`, `blocked`, or `ready_for_review`.
+- `message` is required and limited to 2,000 characters.
+- `blocker` is optional, limited to 1,000 characters, and required when status
+  is `blocked`.
+- The server derives task and agent identity from the authenticated session.
+- The tool records the update in SQLite; the orchestrator decides whether and
+  how to notify Telegram.
+- The database is capped at 128 MiB, with up to 500 task records and 500
+  progress reports. Reports are kept as history until the global report cap
+  requires trimming the oldest entries.
+- `ready_for_review` is treated as a closed task state for retention. Such task
+  records and their progress history are removed after 90 days. Other task
+  states are retained.
+- Progress records are durable but are not a complete audit log, backup, or
+  Telegram notification history.
+
+### `repositories.read_file`
+
+Read a UTF-8 text file inside the current task workspace.
+
+Input:
+
+```json
+{
+  "path": "src/auth/session.ts"
+}
+```
+
+Rules:
+
+- `path` is relative to the workspace root.
+- Reject absolute paths, traversal segments, and paths resolving outside the
+  workspace, including through symbolic links.
+- Enforce a configured maximum response size and return an explicit error if
+  the file is binary, too large, or unavailable.
+
+### `repositories.list_changes`
+
+Return changed file paths, change types, and a bounded diff summary for the
+current task workspace.
+
+Input:
+
+```json
+{}
+```
+
+Do not include secrets in logs or summaries. The first version does not expose
+full diffs through this tool.
+
+### `checks.run`
+
+Start a validation configured for the current repository.
+
+Input:
+
+```json
+{
+  "check_id": "unit-tests"
+}
+```
+
+The server resolves `check_id` through a repository-owned allowlist and runs it
+in the task workspace with time and resource limits. The agent cannot provide
+an arbitrary command, executable path, or environment override.
+
+Output:
+
+```json
+{
+  "run_id": "check run identifier",
+  "status": "queued"
+}
+```
+
+### `checks.get_result`
+
+Read a check started for the current task.
+
+Input:
+
+```json
+{
+  "run_id": "check run identifier"
+}
+```
+
+The server must reject a run ID belonging to another task. Return the final
+status and bounded output summary; do not expose environment variables or
+secret values.
+
+### `repositories.create_pull_request`
+
+Create a pull/merge request for the current task branch, for human review.
+
+Input:
+
+```json
+{
+  "title": "Fix expired access-token handling",
+  "body": "Summary, validation results, and remaining risks."
+}
+```
+
+The server derives repository and branch from the task context; the agent
+cannot select a different repository or base branch. Require task-scoped
+authorization and configured validation policy. This tool can publish code
+for review but cannot merge it.
+
+### `permissions.request_scope_extension`
+
+Ask the orchestrator to request additional, task-bound permissions from the
+configured director. This tool creates a pending approval request; it does not
+grant access.
+
+Input:
+
+```json
+{
+  "requested_tools": ["repositories.read_file", "checks.run"],
+  "resource_constraints": {
+    "repository_id": "repository authorized for this task",
+    "paths": ["src/auth/session.ts"],
+    "check_ids": ["unit-tests"]
+  },
+  "reason": "The task's approved fix requires checking this related auth file."
+}
+```
+
+Rules:
+
+- The agent may request only named tools supported by the server; wildcards,
+  arbitrary commands, and unrestricted access are invalid.
+- Resource constraints must be explicit and limited to the current task's
+  authorized repository/workspace. Another repository or a separate task
+  requires a separate task setup.
+- The server records the request and asks the configured director to approve
+  or reject it in the configured Telegram group.
+- The response contains a `request_id` and `pending` status. The agent remains
+  denied the requested access until approval is verified and recorded.
+- This request-only tool is available to an authenticated active task session
+  even when the requested operational tools are not in its current grant.
+
+## 5. Director approval for scope extensions
+
+The director may authorize an agent to go beyond the task's original scope by
+approving a specific scope-extension request in Telegram. A valid approval
+must meet all of these conditions:
+
+1. The bot verifies both the configured Telegram group ID and the sender's
+   configured director user ID. Being a group administrator or member alone
+   does not establish director authority.
+2. The approval refers to an immutable `request_id` and shows the task, agent,
+   repository, exact tools/actions, resource constraints, reason, and expiry.
+3. The director explicitly approves or rejects that request; a general
+   conversational “yes” does not authorize an action.
+4. An approval may grant a subset of the requested scope, but may not use
+   wildcards or grant broader access than the request.
+5. The orchestrator records the approval and issues a grant bound to the same
+   task, agent, repository/workspace, and approved constraints.
+6. The grant expires at task completion or cancellation, or at its configured
+   expiry time, whichever comes first. The director or administrator may
+   revoke it earlier.
+
+The authorization check uses the union of the task's default permissions and
+its currently active approved grants. The server checks grants on each call;
+it must not trust an agent-supplied claim that an approval happened.
+
+A scope extension does not create a reusable role, persist to another task, or
+override system security policy. It cannot grant arbitrary shell execution,
+secret retrieval, user/role administration, merge, or deployment. Those
+operations remain unavailable to agents in the initial design; any later
+support for consequential actions needs a separate explicit approval flow.
+
+## 6. Permissions
+
+| Role | Allowed operations |
+| --- | --- |
+| Viewer | Read task status and reports through the bot. No agent tool access. |
+| Requester | Create and inspect tasks through the bot; request cancellation. |
+| Agent session | Use only the tools granted for its bound task. |
+| Director | Approve or reject a specific task-scope extension in the configured group. |
+| Approver | Approve or reject other explicitly gated actions through the bot. |
+| Administrator | Configure allowlists and system policy through a separate,
+  authenticated administration path. |
+
+An agent session is not a Telegram user role. Agent permissions are the
+intersection of its task scope, repository policy, and allowed tool set.
+
+For the first implementation, exclude merge, deployment, secret retrieval,
+user/role management, arbitrary shell execution, and cross-task access from the
+agent tool catalog.
+
+## 7. Errors and audit events
+
+The service must return protocol-compatible tool errors for invalid or denied
+requests. At minimum, distinguish:
+
+- `UNAUTHENTICATED` — no valid agent session.
+- `SESSION_EXPIRED` — the task-scoped session expired.
+- `TASK_CONTEXT_MISSING` — no task is bound to the session.
+- `NOT_AUTHORIZED` — the session is not allowed to use the tool.
+- `INVALID_ARGUMENT` — input does not match the tool schema or policy.
+- `PATH_OUTSIDE_WORKSPACE` — requested path escapes the isolated workspace.
+- `CHECK_NOT_ALLOWED` — check ID is not in the repository allowlist.
+- `RESOURCE_NOT_FOUND` — resource does not exist in this task's scope.
+- `PROVIDER_UNAVAILABLE` — a provider adapter failed or is unavailable.
+- `RATE_LIMITED` — a configured rate or resource limit was reached.
+- `STORAGE_ERROR` — a persistent task or progress operation failed.
+
+Errors must not disclose secrets or unrelated task data. Provider failures must
+remain failures; do not return empty or success-shaped fallback results.
+
+Record security-relevant tool calls with a correlation ID, task ID, agent ID,
+tool name, resource identifier, timestamp, and outcome. Do not record access
+tokens, secret values, or unnecessary full file contents.
+
+## 8. Minimum contract tests
+
+Before enabling write-capable or scope-extension tools, test that:
+
+1. Requests without a valid task-scoped identity are denied.
+2. An agent cannot access a different task by changing tool arguments.
+3. An unapproved scope-extension request does not grant additional access.
+4. Only the configured director identity in the configured group can approve
+   an extension, and the approval is tied to its exact request.
+5. A grant cannot exceed its requested resources and expires or is revoked as
+   specified.
+6. Absolute paths, traversal paths, and symlinks outside the workspace are
+   denied.
+7. An unlisted check ID and arbitrary command input are denied.
+8. A check run from another task cannot be read.
+9. Provider failures are reported as errors, not empty successful results.
+10. Pull-request creation cannot target another repository or branch.
+11. Logs and errors do not reveal credentials or secret environment values.
+
+## 9. Decisions intentionally left open
+
+The initial implementation uses Rust, the official Rust MCP SDK, stdio
+transport, Docker, and GitHub as the planned provider. The provider adapter and
+orchestrator are not implemented yet. Remaining decisions include:
+
+- MCP transport and service deployment model beyond the initial stdio
+  prototype.
+- CI provider.
+- Audit coverage beyond persisted task metadata and progress reports.
+- Exact task duration, output-size, and resource limits.
+- Telegram group/user role configuration and administrator recovery process.
+- Exact maximum lifetime for an approved scope extension.

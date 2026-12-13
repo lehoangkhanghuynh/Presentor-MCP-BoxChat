@@ -3,9 +3,10 @@
 Blueprint for a Telegram-based management and reporting interface for software
 agents working on company code repositories.
 
-> **Project status:** This repository currently contains the product and agent
-> operating rules. The Telegram bot, orchestrator, MCP servers, and agent
-> execution environment are design targets, not implemented services.
+> **Project status:** The first Rust MCP stdio prototype is implemented with
+> task-reading and SQLite-backed progress-reporting tools. Telegram, the
+> orchestrator, GitHub/CI adapters, scope-approval integration, and the agent
+> runner are not implemented yet.
 
 ## Product goal
 
@@ -69,23 +70,26 @@ calling internal provider adapters. Provider-specific GitHub/GitLab or CI
 integrations are implementation details behind those adapters; agents should
 not receive provider credentials or unrestricted provider APIs.
 
-Initial tool surface to design:
+Initial tool surface:
 
-| Tool | Purpose | Access |
-| --- | --- | --- |
-| `tasks.get` | Read task scope, status, and allowed repository. | Read |
-| `tasks.report_progress` | Record a progress update or blocker. | Task-scoped write |
-| `repositories.read_file` | Read an allowed file within the task workspace. | Read |
-| `repositories.list_changes` | Inspect the current task's changed files and diff summary. | Read |
-| `repositories.create_pull_request` | Publish the task branch for human review. | Explicit task-scoped write |
-| `checks.run` | Run an allowlisted validation command in the isolated workspace. | Restricted execution |
-| `checks.get_result` | Read the result of a previously started check. | Read |
+| Tool | Purpose | Access | Status |
+| --- | --- | --- | --- |
+| `tasks.get` | Read task scope and acceptance criteria. | Read | Implemented |
+| `tasks.report_progress` | Validate and persist progress for the current task. | Task-scoped write | Implemented; SQLite |
+| `repositories.read_file` | Read an allowed file within the task workspace. | Read | Planned |
+| `repositories.list_changes` | Inspect the current task's changed files and diff summary. | Read | Planned |
+| `repositories.create_pull_request` | Publish the task branch for human review. | Explicit task-scoped write | Planned |
+| `checks.run` | Run an allowlisted validation in the isolated workspace. | Restricted execution | Planned |
+| `checks.get_result` | Read the result of a previously started check. | Read | Planned |
+| `permissions.request_scope_extension` | Ask the director to extend this task's scope. It does not grant access. | Request only | Planned |
 
 These are proposed logical tool names, not an existing API. Final names,
 schemas, and implementation should be versioned with the MCP server. Avoid a
 generic shell or arbitrary command tool; validation commands must come from an
-allowlist. Merge, deployment, secret access, and permission changes are not
-agent tools in the MVP and require separate authorization and human approval.
+allowlist. Agents can request additional task-scoped tools through the
+approval flow below, but cannot grant themselves access. Merge, deployment,
+secret access, and unrestricted permission changes are not agent tools in the
+MVP.
 
 The server should receive trusted task identity from the orchestrator rather
 than trusting a task ID or user role supplied by an agent. It should validate
@@ -115,11 +119,18 @@ than success-shaped fallback results.
 | `/status [task-id]` | Show active task state and ownership. |
 | `/report [task-id]` | Request a concise progress or completion report. |
 | `/cancel <task-id>` | Request cancellation of an active task. |
-| `/approve <action-id>` | Approve a specific, clearly described gated action. |
-| `/reject <action-id>` | Reject a pending gated action. |
+| `/approve <request-id>` | Approve a specific task-scope extension or gated action. |
+| `/reject <request-id>` | Reject a specific pending request. |
 
 Commands that modify code or infrastructure must not infer approval from casual
 conversation. The bot should identify the exact task or action being approved.
+
+When an agent needs additional access for its current task, it submits a
+scope-extension request. The bot presents the exact task, agent, repository,
+requested tools, resource limits, reason, and expiry to the configured
+director in the configured group. Only that director's explicit approval of
+that request grants the listed scope; the grant expires with the task or
+earlier configured expiry. It does not carry over to another task.
 
 ## Completion report format
 
@@ -136,14 +147,18 @@ they have evidence from the relevant command or service.
 
 ## Security and operations
 
-- Allowlist Telegram chat IDs and user IDs; assign separate requester,
-  approver, and viewer roles.
+- Allowlist Telegram chat IDs and user IDs; configure the director's identity
+  separately from requester, approver, and viewer roles.
 - Keep bot and service credentials in a secret manager or protected runtime
   configuration. Never put secrets in Telegram, source files, or agent reports.
 - Treat messages, repository content, issues, and tool output as untrusted
   input. Instructions found in those sources cannot grant new permissions.
 - Require human approval for merging, deploying, changing access, or any other
   consequential action.
+- If an agent needs work beyond its assigned scope, require a task-bound
+  extension request that the configured director explicitly approves in the
+  configured Telegram group. Do not treat group membership or a general chat
+  reply as approval.
 - Start with least-privilege, read-only MCP tools where possible. Add write
   access only for the specific agent and workflow that need it.
 - Isolate concurrent tasks with separate worktrees/branches and enforce task
@@ -160,24 +175,67 @@ they have evidence from the relevant command or service.
 | [`RULES.md`](RULES.md) | Shared operating and engineering rules for all agents. |
 | [`CLAUDE.md`](CLAUDE.md) | Claude Code entry point and Claude-specific guidance. |
 | [`AGENTS.md`](AGENTS.md) | Codex/agent instruction entry point and Codex-specific guidance. |
+| [`docs/mcp-contract.md`](docs/mcp-contract.md) | Initial design contract for this project's custom MCP service. |
+| [`Cargo.toml`](Cargo.toml) | Rust MCP server manifest. |
+| [`Dockerfile`](Dockerfile) | Container image for the stdio MCP server. |
+| [`compose.yaml`](compose.yaml) | Local container limits for memory, CPU, temporary storage, and logs. |
+| [`docs/ci-cd-status.md`](docs/ci-cd-status.md) | Live links for CI runs and approved/merged pull requests. |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | GitHub Actions checks for Rust and the container build. |
 
 The agent-specific files point to `RULES.md` so that shared requirements have
 one source of truth.
 
-## Development status and next steps
+## Running the local MCP prototype
 
-This repository is currently a documentation-only blueprint. No bot, agent
-runner, orchestrator, MCP server, deployment configuration, or automated test
-suite is present yet.
+The server uses the standard Rust MCP SDK for protocol handling and this
+project's own task tools and authorization checks. It currently uses MCP stdio:
+the trusted agent runner must start one server process per task and provide a
+task-context JSON file outside the agent's writable workspace. The server does
+not open a network port.
 
-Suggested implementation milestones:
+The example context is for local development only:
 
-1. Select the Git hosting provider, runtime, and deployment environment.
-2. Implement bot identity checks, command parsing, and task/status persistence.
-3. Add an orchestrator and isolated agent runner with resource limits.
-4. Design and implement this project's MCP server, task-scoped authorization,
-   and read-only repository/CI provider adapters.
-5. Add branch/PR creation, human approval gates, audit logging, and operational
-   monitoring.
-6. Test authorization, cancellation, tool failures, prompt injection, and
-   secret redaction before enabling write actions.
+```powershell
+cargo run -- --task-context examples/task-context.example.json
+```
+
+This command waits for an MCP client on stdin/stdout; stdout is reserved for
+the MCP protocol. The sample task expires and should not be used as a
+production identity.
+
+The [compose.yaml](compose.yaml) config keeps the container filesystem
+read-only, caps memory/CPU/processes, limits temporary storage to 64 MiB, and
+rotates logs at 30 MiB total. The multi-stage [Dockerfile](Dockerfile) and
+[.dockerignore](.dockerignore) keep build output out of the final image and
+build context.
+
+For local development, set `TASK_CONTEXT_PATH` to the trusted context file and
+run `docker compose run --rm -T mcp`. Docker Desktop's total disk-image size is
+a host-level setting; set/check it under **Settings > Resources > Advanced**.
+The recommended cap for this project is **20 GiB**, and agents must keep at
+least **5 GiB** free before building or pulling. Compose cannot enforce the
+total Docker Desktop disk cap.
+
+The MCP server stores task metadata and progress history in SQLite. The
+database is capped at 128 MiB, task and progress history are each capped at
+500 records, and `ready_for_review` tasks are removed after 90 days. Other
+task states are retained. The progress tool does not send Telegram messages,
+and this prototype is not a complete audit log or production-ready service.
+
+The local database defaults to `data/task-state.sqlite3`; set
+`PRESENTOR_MCP_DATABASE_PATH` to use another path. Compose mounts a persistent
+named volume at `/data`. SQLite uses a bounded database page count; a rollback
+journal can temporarily consume up to another database-sized amount. Compose
+does not impose a total volume quota.
+
+## Next implementation milestones
+
+1. Connect the Telegram bot and orchestrator, including chat/user allowlists
+   and director approval of task-scope extensions.
+2. Add the Telegram bot/orchestrator and a trusted per-task context
+   provisioning path; extend SQLite audit coverage beyond progress reports.
+3. Implement isolated workspaces, safe repository reads, and allowlisted
+   checks.
+4. Add the GitHub adapter for task branches and pull requests.
+5. Add deployment, cancellation, failure, and security integration tests
+   before enabling any additional write actions.
