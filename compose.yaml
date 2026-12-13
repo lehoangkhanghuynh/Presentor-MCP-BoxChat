@@ -1,0 +1,29 @@
+services:
+  mcp:
+    build: .
+    command:
+      - --task-context
+      - /run/mcp/task-context.json
+    environment:
+      PRESENTOR_MCP_DATABASE_PATH: /data/task-state.sqlite3
+    stdin_open: true
+    read_only: true
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    volumes:
+      - task-data:/data
+      - type: bind
+        source: ${TASK_CONTEXT_PATH:-./examples/task-context.example.json}
+        target: /run/mcp/task-context.json
+        read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  task-data:

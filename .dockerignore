@@ -1,0 +1,15 @@
+.git
+.gitignore
+target
+/data
+*.sqlite3
+*.sqlite3-journal
+docs
+README.md
+RULES.md
+CLAUDE.md
+AGENTS.md
+examples
+.env
+.env.*
+*.log

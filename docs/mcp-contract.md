@@ -2,13 +2,16 @@
 
 **Status:** Initial design  
 **Scope:** First version of the MCP interface owned by this project  
-**Implementation:** Not implemented
+**Implementation:** Rust stdio prototype; `tasks.get` and
+`tasks.report_progress` implemented with bounded SQLite persistence; remaining
+tools not implemented
 
 This document defines the first tool contract for the project's own MCP
 service. It does not configure or depend on an MCP server from another
 repository. The MCP protocol is the agent-to-tool interface; task authorization,
 repository access, and provider integrations are implemented and operated by
-this system.
+this system. The implementation uses the Rust MCP SDK only for protocol
+handling; tool behavior and authorization belong to this project.
 
 ## 1. Design goals
 
@@ -55,6 +58,7 @@ Each agent session is bound to:
 | --- | --- |
 | `task_id` | The single task this session may act on. |
 | `agent_id` | The agent identity for audit and authorization. |
+| `status` | The current task state supplied by the orchestrator. |
 | `repository_id` | The repository authorized for this task. |
 | `workspace_id` | The isolated checkout/worktree for this task. |
 | `allowed_tools` | Server-derived tool permissions for the session. |
@@ -63,6 +67,11 @@ Each agent session is bound to:
 
 This context is established outside tool input and must not be agent-editable.
 The exact authentication mechanism is a later deployment decision.
+
+The first prototype uses stdio transport. A trusted runner must launch one
+process per task and supply its context file outside the agent's writable
+workspace. The prototype does not expose a network listener or authenticate
+remote clients.
 
 Recommended task states:
 
@@ -83,8 +92,8 @@ condition is satisfied.
 ## 4. Initial tool catalog
 
 The names and schemas below are proposed project-owned tool contracts. They
-should be versioned and validated against the MCP SDK selected during
-implementation.
+should be versioned and validated against the MCP SDK. The first prototype
+implements only `tasks.get` and `tasks.report_progress`.
 
 ### `tasks.get`
 
@@ -108,7 +117,13 @@ Output fields:
   "repository_id": "authorized repository",
   "workspace_id": "isolated workspace",
   "branch": "task branch",
-  "acceptance_criteria": ["observable completion condition"]
+  "acceptance_criteria": ["observable completion condition"],
+  "latest_progress": {
+    "status": "running",
+    "message": "Implemented the input validation.",
+    "reported_at_unix": 1893450000,
+    "durability": "sqlite"
+  }
 }
 ```
 
@@ -136,8 +151,16 @@ Rules:
 - `blocker` is optional, limited to 1,000 characters, and required when status
   is `blocked`.
 - The server derives task and agent identity from the authenticated session.
-- The tool records the update; the orchestrator decides whether and how to
-  notify Telegram.
+- The tool records the update in SQLite; the orchestrator decides whether and
+  how to notify Telegram.
+- The database is capped at 128 MiB, with up to 500 task records and 500
+  progress reports. Reports are kept as history until the global report cap
+  requires trimming the oldest entries.
+- `ready_for_review` is treated as a closed task state for retention. Such task
+  records and their progress history are removed after 90 days. Other task
+  states are retained.
+- Progress records are durable but are not a complete audit log, backup, or
+  Telegram notification history.
 
 ### `repositories.read_file`
 
@@ -331,6 +354,7 @@ requests. At minimum, distinguish:
 - `RESOURCE_NOT_FOUND` — resource does not exist in this task's scope.
 - `PROVIDER_UNAVAILABLE` — a provider adapter failed or is unavailable.
 - `RATE_LIMITED` — a configured rate or resource limit was reached.
+- `STORAGE_ERROR` — a persistent task or progress operation failed.
 
 Errors must not disclose secrets or unrelated task data. Provider failures must
 remain failures; do not return empty or success-shaped fallback results.
@@ -360,13 +384,14 @@ Before enabling write-capable or scope-extension tools, test that:
 
 ## 9. Decisions intentionally left open
 
-Choose these before implementation, without changing the tool authorization
-contract:
+The initial implementation uses Rust, the official Rust MCP SDK, stdio
+transport, Docker, and GitHub as the planned provider. The provider adapter and
+orchestrator are not implemented yet. Remaining decisions include:
 
-- Runtime and MCP SDK.
-- MCP transport and service deployment model.
-- Git provider and CI provider.
-- Task persistence and audit-log storage.
+- MCP transport and service deployment model beyond the initial stdio
+  prototype.
+- CI provider.
+- Audit coverage beyond persisted task metadata and progress reports.
 - Exact task duration, output-size, and resource limits.
 - Telegram group/user role configuration and administrator recovery process.
 - Exact maximum lifetime for an approved scope extension.

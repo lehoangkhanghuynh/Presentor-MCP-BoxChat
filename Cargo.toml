@@ -1,0 +1,13 @@
+[package]
+name = "presentor_mcp_boxchat"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[dependencies]
+rmcp = { version = "=3.13.0", default-features = false, features = ["macros", "server", "transport-io"] }
+schemars = "1.2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio-rusqlite = { version = "=0.8.0", features = ["bundled"] }

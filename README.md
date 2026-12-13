@@ -3,9 +3,10 @@
 Blueprint for a Telegram-based management and reporting interface for software
 agents working on company code repositories.
 
-> **Project status:** This repository currently contains the product and agent
-> operating rules. The Telegram bot, orchestrator, MCP servers, and agent
-> execution environment are design targets, not implemented services.
+> **Project status:** The first Rust MCP stdio prototype is implemented with
+> task-reading and SQLite-backed progress-reporting tools. Telegram, the
+> orchestrator, GitHub/CI adapters, scope-approval integration, and the agent
+> runner are not implemented yet.
 
 ## Product goal
 
@@ -69,18 +70,18 @@ calling internal provider adapters. Provider-specific GitHub/GitLab or CI
 integrations are implementation details behind those adapters; agents should
 not receive provider credentials or unrestricted provider APIs.
 
-Initial tool surface to design:
+Initial tool surface:
 
-| Tool | Purpose | Access |
-| --- | --- | --- |
-| `tasks.get` | Read task scope, status, and allowed repository. | Read |
-| `tasks.report_progress` | Record a progress update or blocker. | Task-scoped write |
-| `repositories.read_file` | Read an allowed file within the task workspace. | Read |
-| `repositories.list_changes` | Inspect the current task's changed files and diff summary. | Read |
-| `repositories.create_pull_request` | Publish the task branch for human review. | Explicit task-scoped write |
-| `checks.run` | Run an allowlisted validation command in the isolated workspace. | Restricted execution |
-| `checks.get_result` | Read the result of a previously started check. | Read |
-| `permissions.request_scope_extension` | Ask the director to extend this task's scope. It does not grant access. | Request only |
+| Tool | Purpose | Access | Status |
+| --- | --- | --- | --- |
+| `tasks.get` | Read task scope and acceptance criteria. | Read | Implemented |
+| `tasks.report_progress` | Validate and persist progress for the current task. | Task-scoped write | Implemented; SQLite |
+| `repositories.read_file` | Read an allowed file within the task workspace. | Read | Planned |
+| `repositories.list_changes` | Inspect the current task's changed files and diff summary. | Read | Planned |
+| `repositories.create_pull_request` | Publish the task branch for human review. | Explicit task-scoped write | Planned |
+| `checks.run` | Run an allowlisted validation in the isolated workspace. | Restricted execution | Planned |
+| `checks.get_result` | Read the result of a previously started check. | Read | Planned |
+| `permissions.request_scope_extension` | Ask the director to extend this task's scope. It does not grant access. | Request only | Planned |
 
 These are proposed logical tool names, not an existing API. Final names,
 schemas, and implementation should be versioned with the MCP server. Avoid a
@@ -175,26 +176,66 @@ they have evidence from the relevant command or service.
 | [`CLAUDE.md`](CLAUDE.md) | Claude Code entry point and Claude-specific guidance. |
 | [`AGENTS.md`](AGENTS.md) | Codex/agent instruction entry point and Codex-specific guidance. |
 | [`docs/mcp-contract.md`](docs/mcp-contract.md) | Initial design contract for this project's custom MCP service. |
+| [`Cargo.toml`](Cargo.toml) | Rust MCP server manifest. |
+| [`Dockerfile`](Dockerfile) | Container image for the stdio MCP server. |
+| [`compose.yaml`](compose.yaml) | Local container limits for memory, CPU, temporary storage, and logs. |
+| [`docs/ci-cd-status.md`](docs/ci-cd-status.md) | Live links for CI runs and approved/merged pull requests. |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | GitHub Actions checks for Rust and the container build. |
 
 The agent-specific files point to `RULES.md` so that shared requirements have
 one source of truth.
 
-## Development status and next steps
+## Running the local MCP prototype
 
-This repository is currently a documentation-only blueprint. No bot, agent
-runner, orchestrator, MCP server, deployment configuration, or automated test
-suite is present yet.
+The server uses the standard Rust MCP SDK for protocol handling and this
+project's own task tools and authorization checks. It currently uses MCP stdio:
+the trusted agent runner must start one server process per task and provide a
+task-context JSON file outside the agent's writable workspace. The server does
+not open a network port.
 
-Suggested implementation milestones:
+The example context is for local development only:
 
-1. Review and agree on the task model, roles, and custom MCP tool contract in
-   [`docs/mcp-contract.md`](docs/mcp-contract.md).
-2. Select the Git hosting provider, runtime, transport, and deployment
-   environment.
-3. Implement bot identity checks, command parsing, and task/status persistence.
-4. Build this project's MCP server and task-scoped authorization, starting
-   with task reads, progress reporting, and workspace reads.
-5. Add isolated agent execution, allowlisted checks, then pull-request creation
-   and human approval gates.
-6. Test authorization, cancellation, tool failures, prompt injection, and
-   secret redaction before enabling write actions.
+```powershell
+cargo run -- --task-context examples/task-context.example.json
+```
+
+This command waits for an MCP client on stdin/stdout; stdout is reserved for
+the MCP protocol. The sample task expires and should not be used as a
+production identity.
+
+The [compose.yaml](compose.yaml) config keeps the container filesystem
+read-only, caps memory/CPU/processes, limits temporary storage to 64 MiB, and
+rotates logs at 30 MiB total. The multi-stage [Dockerfile](Dockerfile) and
+[.dockerignore](.dockerignore) keep build output out of the final image and
+build context.
+
+For local development, set `TASK_CONTEXT_PATH` to the trusted context file and
+run `docker compose run --rm -T mcp`. Docker Desktop's total disk-image size is
+a host-level setting; set/check it under **Settings > Resources > Advanced**.
+The recommended cap for this project is **20 GiB**, and agents must keep at
+least **5 GiB** free before building or pulling. Compose cannot enforce the
+total Docker Desktop disk cap.
+
+The MCP server stores task metadata and progress history in SQLite. The
+database is capped at 128 MiB, task and progress history are each capped at
+500 records, and `ready_for_review` tasks are removed after 90 days. Other
+task states are retained. The progress tool does not send Telegram messages,
+and this prototype is not a complete audit log or production-ready service.
+
+The local database defaults to `data/task-state.sqlite3`; set
+`PRESENTOR_MCP_DATABASE_PATH` to use another path. Compose mounts a persistent
+named volume at `/data`. SQLite uses a bounded database page count; a rollback
+journal can temporarily consume up to another database-sized amount. Compose
+does not impose a total volume quota.
+
+## Next implementation milestones
+
+1. Connect the Telegram bot and orchestrator, including chat/user allowlists
+   and director approval of task-scope extensions.
+2. Add the Telegram bot/orchestrator and a trusted per-task context
+   provisioning path; extend SQLite audit coverage beyond progress reports.
+3. Implement isolated workspaces, safe repository reads, and allowlisted
+   checks.
+4. Add the GitHub adapter for task branches and pull requests.
+5. Add deployment, cancellation, failure, and security integration tests
+   before enabling any additional write actions.
