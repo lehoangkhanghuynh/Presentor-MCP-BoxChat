@@ -1,7 +1,9 @@
+pub mod ai_explainer;
 pub mod bot_config;
 pub mod context;
 pub mod gateway;
 pub mod orchestrator;
+pub mod repo_context;
 pub mod server;
 pub mod storage;
 pub mod telegram;

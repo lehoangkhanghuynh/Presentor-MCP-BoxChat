@@ -1,6 +1,7 @@
 use std::{env, error::Error, io, path::PathBuf, process, sync::Arc};
 
 use presentor_mcp_boxchat::{
+    ai_explainer::{BaAgent, GeminiBaAgent},
     bot_config::BotConfig,
     orchestrator::Orchestrator,
     storage::{TaskStore, database_path_from},
@@ -27,8 +28,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let telegram_client = Arc::new(ReqwestTelegramClient::new(bot_token)?);
     let database_path = database_path_from(env::var_os("PRESENTOR_MCP_DATABASE_PATH"))?;
     let store = TaskStore::open(&database_path).await?;
-    let orchestrator = Arc::new(Orchestrator::new(config, store)?);
-    let runner = TelegramBotRunner::new(telegram_client, orchestrator);
+
+    let mut orchestrator = Orchestrator::new(config.clone(), store)?;
+    match env::var("GEMINI_API_KEY") {
+        Ok(api_key) if !api_key.trim().is_empty() => {
+            let ba_agent = GeminiBaAgent::new(config.gemini_model.clone(), api_key)?;
+            eprintln!("BA Agent enabled with Gemini model {}", config.gemini_model);
+            orchestrator = orchestrator.with_ba_agent(Arc::new(ba_agent) as Arc<dyn BaAgent>);
+        }
+        _ => {
+            eprintln!("GEMINI_API_KEY not set; /ask BA Agent is disabled");
+        }
+    }
+
+    let runner = TelegramBotRunner::new(telegram_client, Arc::new(orchestrator));
 
     eprintln!("Starting Telegram Bot & Orchestrator");
     runner

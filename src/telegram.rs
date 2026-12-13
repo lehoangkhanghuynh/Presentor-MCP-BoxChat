@@ -14,6 +14,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const DEFAULT_POLL_TIMEOUT_SECONDS: u64 = 25;
 const HTTP_TIMEOUT_BUFFER_SECONDS: u64 = 10;
 const ERROR_BACKOFF_DURATION: Duration = Duration::from_secs(3);
+const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4_000;
 
 pub trait TelegramApi: Send + Sync {
     fn get_updates(
@@ -145,9 +146,10 @@ impl TelegramApi for ReqwestTelegramClient {
     fn send_message(&self, reply: &OutboundReply) -> BoxFuture<'_, Result<(), TelegramError>> {
         let reply = reply.clone();
         Box::pin(async move {
+            let safe_text = truncate_telegram_text(&reply.text);
             let mut body = json!({
                 "chat_id": reply.chat_id,
-                "text": reply.text,
+                "text": safe_text,
             });
             if let Some(reply_to_message_id) = reply.reply_to_message_id {
                 body["reply_to_message_id"] = json!(reply_to_message_id);
@@ -335,6 +337,15 @@ fn sanitize_error(message: &str, token: &str) -> String {
     }
 }
 
+fn truncate_telegram_text(text: &str) -> String {
+    if text.chars().count() <= TELEGRAM_MAX_MESSAGE_CHARS {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(TELEGRAM_MAX_MESSAGE_CHARS - 16).collect();
+    out.push_str("\n... [truncated]");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -342,7 +353,8 @@ mod tests {
     use super::*;
     use crate::{
         bot_config::{
-            BotConfig, DEFAULT_SCOPE_EXTENSION_TTL_SECONDS, DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
+            BotConfig, DEFAULT_ASK_COOLDOWN_SECONDS, DEFAULT_GEMINI_MODEL,
+            DEFAULT_SCOPE_EXTENSION_TTL_SECONDS, DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             DEFAULT_TASK_TTL_SECONDS,
         },
         storage::TaskStore,
@@ -388,6 +400,7 @@ mod tests {
         BotConfig {
             schema_version: 1,
             allowed_chat_ids: vec![-1001],
+            community_chat_ids: vec![],
             director_chat_id: -1001,
             director_user_id: 10,
             approver_user_ids: vec![],
@@ -401,6 +414,9 @@ mod tests {
             scope_extension_ttl_seconds: DEFAULT_SCOPE_EXTENSION_TTL_SECONDS,
             scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             context_output_dir: None,
+            repo_root: None,
+            gemini_model: DEFAULT_GEMINI_MODEL.to_owned(),
+            ask_cooldown_seconds: DEFAULT_ASK_COOLDOWN_SECONDS,
         }
     }
 

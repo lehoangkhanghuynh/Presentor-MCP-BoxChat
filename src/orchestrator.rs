@@ -1,14 +1,20 @@
 use std::{
+    collections::HashMap,
     fs,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
+    ai_explainer::{BaAgent, BaExplainRequest},
     bot_config::BotConfig,
     context::{TaskContext, TaskStatus},
     gateway::{AuthorizedCommand, BotCommand, BotGateway, GatewayError, IncomingTelegramMessage},
+    repo_context::build_repo_snapshot,
     storage::{
         CancelTaskOutcome, NewAuditEvent, NewOrchestratedTask, NewScopeExtensionRequest,
         OrchestratedTaskSummary, ResourceConstraints, ScopeExtensionRequestRecord, StoreError,
@@ -28,6 +34,7 @@ const SUPPORTED_EXTENSION_TOOLS: &[&str] = &[
 
 const MAX_TITLE_SUMMARY_CHARS: usize = 80;
 const MAX_EXTENSION_REASON_CHARS: usize = 1_000;
+const MAX_RATE_LIMIT_ENTRIES: usize = 1_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutboundReply {
@@ -51,6 +58,8 @@ pub struct Orchestrator {
     config: BotConfig,
     store: TaskStore,
     sequence: AtomicU64,
+    ba_agent: Option<Arc<dyn BaAgent>>,
+    ask_last_seen: Mutex<HashMap<i64, u64>>,
 }
 
 impl Orchestrator {
@@ -60,7 +69,14 @@ impl Orchestrator {
             config,
             store,
             sequence: AtomicU64::new(1),
+            ba_agent: None,
+            ask_last_seen: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn with_ba_agent(mut self, ba_agent: Arc<dyn BaAgent>) -> Self {
+        self.ba_agent = Some(ba_agent);
+        self
     }
 
     pub fn config(&self) -> &BotConfig {
@@ -247,6 +263,16 @@ impl Orchestrator {
             }
             BotCommand::Status { task_id } => self.handle_status(task_id).await,
             BotCommand::Report { task_id } => self.handle_report(task_id).await,
+            BotCommand::Ask { question } => {
+                self.handle_ask(
+                    authorized.chat_id,
+                    authorized.actor_user_id,
+                    authorized.actor_role,
+                    question,
+                    now_unix,
+                )
+                .await
+            }
             BotCommand::Cancel { task_id } => {
                 self.handle_cancel(
                     authorized.chat_id,
@@ -290,10 +316,11 @@ impl Orchestrator {
         format!(
             "Presentor MCP BoxChat (your role: {actor_role})\n\
              Commands:\n\
-             /task [repo=<repository_id>] <description> — Create a task\n\
+             /ask [question] (or /ba, /explain) — Ask the BA Agent about repo progress & plans\n\
              /status [task-id] — View task status and ownership\n\
              /report [task-id] — Request progress/completion summary\n\
-             /cancel <task-id> — Cancel an active task and revoke grants\n\
+             /task [repo=<repository_id>] <description> — Create a task (requester)\n\
+             /cancel <task-id> — Cancel an active task and revoke grants (requester)\n\
              /approve <request-id> [tools=t1,t2] — Director approval in director group\n\
              /reject <request-id> [reason] — Director rejection in director group"
         )
@@ -600,6 +627,145 @@ impl Orchestrator {
         }
     }
 
+    async fn handle_ask(
+        &self,
+        chat_id: i64,
+        actor_user_id: i64,
+        actor_role: &str,
+        question: String,
+        now_unix: u64,
+    ) -> String {
+        let Some(ba_agent) = &self.ba_agent else {
+            return "BA Agent chưa được bật (cần cấu hình biến môi trường GEMINI_API_KEY để dùng /ask)."
+                .to_owned();
+        };
+
+        if let Some(wait_seconds) = self.check_and_record_ask_cooldown(actor_user_id, now_unix) {
+            let _ = self
+                .store
+                .record_audit_event(NewAuditEvent {
+                    correlation_id: self.next_id("corr", now_unix),
+                    task_id: None,
+                    agent_id: None,
+                    actor_user_id: Some(actor_user_id),
+                    actor_role: Some(actor_role.to_owned()),
+                    chat_id: Some(chat_id),
+                    event_type: "ba_agent.rate_limited".to_owned(),
+                    resource_id: None,
+                    outcome: "rate_limited".to_owned(),
+                    detail: Some(format!("Cooldown {wait_seconds}s remaining")),
+                    created_at_unix: now_unix,
+                })
+                .await;
+            return format!(
+                "Bạn vừa hỏi gần đây — vui lòng đợi {wait_seconds} giây nữa rồi dùng /ask lại."
+            );
+        }
+
+        let repo_snapshot = self.config.repo_root.as_deref().and_then(|root| {
+            match build_repo_snapshot(root, &question) {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    eprintln!("Could not read repo_root for BA Agent: {error}");
+                    None
+                }
+            }
+        });
+
+        let task_summaries = match self.store.list_tasks_for_orchestrator(15).await {
+            Ok(tasks) => tasks
+                .into_iter()
+                .map(|summary| {
+                    let latest = summary
+                        .latest_progress
+                        .as_ref()
+                        .map(|p| format!(" | latest ({}): {}", p.status, p.message))
+                        .unwrap_or_default();
+                    format!(
+                        "{} | {} | {} | branch: {}{}",
+                        summary.task.task_id,
+                        summary.task.status,
+                        summary.task.title,
+                        summary.task.branch,
+                        latest
+                    )
+                })
+                .collect(),
+            Err(error) => {
+                eprintln!("Could not load tasks for BA Agent: {error}");
+                Vec::new()
+            }
+        };
+
+        let request = BaExplainRequest {
+            question,
+            repository_id: self.config.default_repository_id.clone(),
+            task_summaries,
+            repo_snapshot,
+        };
+
+        match ba_agent.explain(request).await {
+            Ok(answer) => {
+                let _ = self
+                    .store
+                    .record_audit_event(NewAuditEvent {
+                        correlation_id: self.next_id("corr", now_unix),
+                        task_id: None,
+                        agent_id: None,
+                        actor_user_id: Some(actor_user_id),
+                        actor_role: Some(actor_role.to_owned()),
+                        chat_id: Some(chat_id),
+                        event_type: "ba_agent.answered".to_owned(),
+                        resource_id: Some(self.config.default_repository_id.clone()),
+                        outcome: "succeeded".to_owned(),
+                        detail: None,
+                        created_at_unix: now_unix,
+                    })
+                    .await;
+                answer
+            }
+            Err(error) => {
+                eprintln!("BA Agent request failed: {error}");
+                let _ = self
+                    .store
+                    .record_audit_event(NewAuditEvent {
+                        correlation_id: self.next_id("corr", now_unix),
+                        task_id: None,
+                        agent_id: None,
+                        actor_user_id: Some(actor_user_id),
+                        actor_role: Some(actor_role.to_owned()),
+                        chat_id: Some(chat_id),
+                        event_type: "ba_agent.failed".to_owned(),
+                        resource_id: Some(self.config.default_repository_id.clone()),
+                        outcome: "failed".to_owned(),
+                        detail: Some(error.to_string()),
+                        created_at_unix: now_unix,
+                    })
+                    .await;
+                format!("BA Agent tạm thời không trả lời được: {error}")
+            }
+        }
+    }
+
+    fn check_and_record_ask_cooldown(&self, user_id: i64, now_unix: u64) -> Option<u64> {
+        let cooldown = self.config.ask_cooldown_seconds;
+        if cooldown == 0 {
+            return None;
+        }
+        let mut guard = self.ask_last_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&last) = guard.get(&user_id) {
+            let elapsed = now_unix.saturating_sub(last);
+            if elapsed < cooldown {
+                return Some(cooldown - elapsed);
+            }
+        }
+        if guard.len() >= MAX_RATE_LIMIT_ENTRIES {
+            guard.retain(|_, &mut ts| now_unix.saturating_sub(ts) < cooldown);
+        }
+        guard.insert(user_id, now_unix);
+        None
+    }
+
     fn next_id(&self, prefix: &str, now_unix: u64) -> String {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}-{now_unix}-{seq}")
@@ -687,15 +853,17 @@ fn current_unix_time() -> Result<u64, std::io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_explainer::{AiExplainerError, BoxFuture};
     use crate::bot_config::{
-        DEFAULT_SCOPE_EXTENSION_TTL_SECONDS, DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
-        DEFAULT_TASK_TTL_SECONDS,
+        DEFAULT_ASK_COOLDOWN_SECONDS, DEFAULT_GEMINI_MODEL, DEFAULT_SCOPE_EXTENSION_TTL_SECONDS,
+        DEFAULT_SCOPE_REQUEST_TTL_SECONDS, DEFAULT_TASK_TTL_SECONDS,
     };
 
     fn test_config() -> BotConfig {
         BotConfig {
             schema_version: 1,
             allowed_chat_ids: vec![-1001, -1002],
+            community_chat_ids: vec![-1003],
             director_chat_id: -1001,
             director_user_id: 10,
             approver_user_ids: vec![20],
@@ -709,6 +877,34 @@ mod tests {
             scope_extension_ttl_seconds: DEFAULT_SCOPE_EXTENSION_TTL_SECONDS,
             scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             context_output_dir: None,
+            repo_root: None,
+            gemini_model: DEFAULT_GEMINI_MODEL.to_owned(),
+            ask_cooldown_seconds: DEFAULT_ASK_COOLDOWN_SECONDS,
+        }
+    }
+
+    struct MockBaAgent {
+        captured: Mutex<Vec<BaExplainRequest>>,
+    }
+
+    impl MockBaAgent {
+        fn new() -> Self {
+            Self {
+                captured: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl BaAgent for MockBaAgent {
+        fn explain(
+            &self,
+            request: BaExplainRequest,
+        ) -> BoxFuture<'_, Result<String, AiExplainerError>> {
+            Box::pin(async move {
+                let q = request.question.clone();
+                self.captured.lock().expect("lock").push(request);
+                Ok(format!("BA Summary for: {q}"))
+            })
         }
     }
 
@@ -837,5 +1033,38 @@ mod tests {
             invalid_req,
             Err(OrchestratorError::InvalidRequest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn community_ask_invokes_ba_agent_and_enforces_cooldown() {
+        let store = TaskStore::open_in_memory().await.expect("open db");
+        let mock_agent = Arc::new(MockBaAgent::new());
+        let orchestrator = Orchestrator::new(test_config(), store)
+            .expect("init orchestrator")
+            .with_ba_agent(Arc::clone(&mock_agent) as Arc<dyn BaAgent>);
+
+        orchestrator
+            .handle_message(&msg(-1001, 30, "/task Add BA explainer"))
+            .await
+            .expect("create task");
+
+        let reply = orchestrator
+            .handle_message(&msg(-1003, 777, "/ask Đã làm được gì rồi?"))
+            .await
+            .expect("community user gets BA reply");
+        assert!(reply.text.contains("BA Summary for: Đã làm được gì rồi?"));
+
+        {
+            let captured = mock_agent.captured.lock().expect("lock captured");
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].task_summaries.len(), 1);
+            assert!(captured[0].task_summaries[0].contains("Add BA explainer"));
+        }
+
+        let rate_limited = orchestrator
+            .handle_message(&msg(-1003, 777, "/ask Hỏi lại ngay"))
+            .await
+            .expect("rate limit reply");
+        assert!(rate_limited.text.contains("giây"));
     }
 }

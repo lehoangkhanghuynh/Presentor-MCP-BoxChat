@@ -2,6 +2,8 @@ use crate::bot_config::BotConfig;
 use crate::context::{MAX_DESCRIPTION_LENGTH, MAX_ID_LENGTH};
 
 const MAX_REASON_LENGTH: usize = 1_000;
+const MAX_ASK_QUESTION_LENGTH: usize = 1_000;
+const DEFAULT_BA_OVERVIEW_QUESTION: &str = "Tóm tắt những gì repository đã làm được, kiến trúc hiện tại và các hạng mục chuẩn bị làm tiếp theo.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncomingTelegramMessage {
@@ -24,6 +26,9 @@ pub enum BotCommand {
     },
     Report {
         task_id: Option<String>,
+    },
+    Ask {
+        question: String,
     },
     Cancel {
         task_id: String,
@@ -98,7 +103,10 @@ impl BotGateway {
         let command = parse_command(&message.text)?;
 
         match &command {
-            BotCommand::Help | BotCommand::Status { .. } | BotCommand::Report { .. } => {
+            BotCommand::Help
+            | BotCommand::Status { .. }
+            | BotCommand::Report { .. }
+            | BotCommand::Ask { .. } => {
                 if !config.can_read_tasks(message.chat_id, message.sender_user_id) {
                     return Err(GatewayError::InsufficientRole {
                         required_role: "viewer",
@@ -141,6 +149,7 @@ impl BotCommand {
             Self::CreateTask { .. } => "/task",
             Self::Status { .. } => "/status",
             Self::Report { .. } => "/report",
+            Self::Ask { .. } => "/ask",
             Self::Cancel { .. } => "/cancel",
             Self::Approve { .. } => "/approve",
             Self::Reject { .. } => "/reject",
@@ -172,6 +181,7 @@ pub fn parse_command(raw_text: &str) -> Result<BotCommand, GatewayError> {
         "/report" => Ok(BotCommand::Report {
             task_id: parse_optional_id(rest, "usage: /report [task-id]")?,
         }),
+        "/ask" | "/explain" | "/ba" => parse_ask_command(rest),
         "/cancel" => Ok(BotCommand::Cancel {
             task_id: parse_required_id(rest, "usage: /cancel <task-id>")?,
         }),
@@ -300,6 +310,22 @@ fn parse_reject_command(rest: &str) -> Result<BotCommand, GatewayError> {
     })
 }
 
+fn parse_ask_command(rest: &str) -> Result<BotCommand, GatewayError> {
+    if rest.is_empty() {
+        return Ok(BotCommand::Ask {
+            question: DEFAULT_BA_OVERVIEW_QUESTION.to_owned(),
+        });
+    }
+    if rest.chars().count() > MAX_ASK_QUESTION_LENGTH {
+        return Err(GatewayError::InvalidCommand(
+            "question exceeds 1,000 characters",
+        ));
+    }
+    Ok(BotCommand::Ask {
+        question: rest.to_owned(),
+    })
+}
+
 fn parse_optional_id(
     rest: &str,
     usage_error: &'static str,
@@ -336,14 +362,15 @@ fn validate_id_token(value: &str, err: &'static str) -> Result<(), GatewayError>
 mod tests {
     use super::*;
     use crate::bot_config::{
-        DEFAULT_SCOPE_EXTENSION_TTL_SECONDS, DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
-        DEFAULT_TASK_TTL_SECONDS,
+        DEFAULT_ASK_COOLDOWN_SECONDS, DEFAULT_GEMINI_MODEL, DEFAULT_SCOPE_EXTENSION_TTL_SECONDS,
+        DEFAULT_SCOPE_REQUEST_TTL_SECONDS, DEFAULT_TASK_TTL_SECONDS,
     };
 
     fn test_config() -> BotConfig {
         BotConfig {
             schema_version: 1,
             allowed_chat_ids: vec![-1001, -1002],
+            community_chat_ids: vec![-1003],
             director_chat_id: -1001,
             director_user_id: 10,
             approver_user_ids: vec![20],
@@ -357,6 +384,9 @@ mod tests {
             scope_extension_ttl_seconds: DEFAULT_SCOPE_EXTENSION_TTL_SECONDS,
             scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             context_output_dir: None,
+            repo_root: None,
+            gemini_model: DEFAULT_GEMINI_MODEL.to_owned(),
+            ask_cooldown_seconds: DEFAULT_ASK_COOLDOWN_SECONDS,
         }
     }
 
@@ -464,6 +494,35 @@ mod tests {
         assert!(matches!(
             BotGateway::authorize_and_parse(&config, &msg(-1001, 10, "/approve req-42 tools=*")),
             Err(GatewayError::InvalidCommand(_))
+        ));
+    }
+
+    #[test]
+    fn community_chat_allows_ask_and_blocks_task_creation() {
+        let config = test_config();
+        let ask = BotGateway::authorize_and_parse(
+            &config,
+            &msg(-1003, 555_555, "/ask Repo đã làm được gì?"),
+        )
+        .expect("community user can /ask");
+        assert_eq!(ask.actor_role, "community_viewer");
+        assert_eq!(
+            ask.command,
+            BotCommand::Ask {
+                question: "Repo đã làm được gì?".to_owned()
+            }
+        );
+
+        let bare_ba = BotGateway::authorize_and_parse(&config, &msg(-1003, 555_555, "/ba"))
+            .expect("community user can /ba");
+        assert!(matches!(bare_ba.command, BotCommand::Ask { .. }));
+
+        assert!(matches!(
+            BotGateway::authorize_and_parse(&config, &msg(-1003, 555_555, "/task Inject")),
+            Err(GatewayError::InsufficientRole {
+                required_role: "requester",
+                command: "/task"
+            })
         ));
     }
 }

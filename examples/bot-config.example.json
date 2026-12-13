@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "allowed_chat_ids": [-1001234567890],
+  "community_chat_ids": [],
   "director_chat_id": -1001234567890,
   "director_user_id": 100000001,
   "approver_user_ids": [100000002],
@@ -16,5 +17,8 @@
   "task_ttl_seconds": 14400,
   "scope_extension_ttl_seconds": 3600,
   "scope_request_ttl_seconds": 3600,
-  "context_output_dir": "run/task-contexts"
+  "context_output_dir": "run/task-contexts",
+  "repo_root": ".",
+  "gemini_model": "gemini-2.5-flash",
+  "ask_cooldown_seconds": 20
 }

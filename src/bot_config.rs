@@ -10,8 +10,11 @@ use crate::context::MAX_ID_LENGTH;
 pub const DEFAULT_TASK_TTL_SECONDS: u64 = 4 * 60 * 60;
 pub const DEFAULT_SCOPE_EXTENSION_TTL_SECONDS: u64 = 60 * 60;
 pub const DEFAULT_SCOPE_REQUEST_TTL_SECONDS: u64 = 60 * 60;
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_ASK_COOLDOWN_SECONDS: u64 = 20;
 const MAX_TASK_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_SCOPE_REQUEST_TTL_SECONDS: u64 = 24 * 60 * 60;
+const MAX_ASK_COOLDOWN_SECONDS: u64 = 3_600;
 
 fn default_task_ttl_seconds() -> u64 {
     DEFAULT_TASK_TTL_SECONDS
@@ -29,11 +32,21 @@ fn default_allowed_tools() -> Vec<String> {
     vec!["tasks.get".to_owned(), "tasks.report_progress".to_owned()]
 }
 
+fn default_gemini_model() -> String {
+    DEFAULT_GEMINI_MODEL.to_owned()
+}
+
+fn default_ask_cooldown_seconds() -> u64 {
+    DEFAULT_ASK_COOLDOWN_SECONDS
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BotConfig {
     pub schema_version: u32,
     pub allowed_chat_ids: Vec<i64>,
+    #[serde(default)]
+    pub community_chat_ids: Vec<i64>,
     pub director_chat_id: i64,
     pub director_user_id: i64,
     #[serde(default)]
@@ -54,12 +67,19 @@ pub struct BotConfig {
     pub scope_request_ttl_seconds: u64,
     #[serde(default)]
     pub context_output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub repo_root: Option<PathBuf>,
+    #[serde(default = "default_gemini_model")]
+    pub gemini_model: String,
+    #[serde(default = "default_ask_cooldown_seconds")]
+    pub ask_cooldown_seconds: u64,
 }
 
 impl BotConfig {
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let contents = fs::read_to_string(path)?;
-        let config: Self = serde_json::from_str(&contents)?;
+        let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        let config: Self = serde_json::from_str(stripped)?;
         config.validate()?;
         Ok(config)
     }
@@ -70,6 +90,9 @@ impl BotConfig {
         }
         if self.allowed_chat_ids.is_empty() || self.allowed_chat_ids.contains(&0) {
             return Err(BotConfigError::InvalidAllowlist("allowed_chat_ids"));
+        }
+        if self.community_chat_ids.contains(&0) {
+            return Err(BotConfigError::InvalidAllowlist("community_chat_ids"));
         }
         if self.director_chat_id == 0 || !self.allowed_chat_ids.contains(&self.director_chat_id) {
             return Err(BotConfigError::InvalidDirectorChat);
@@ -126,12 +149,23 @@ impl BotConfig {
         {
             return Err(BotConfigError::InvalidTtl("scope_request_ttl_seconds"));
         }
+        validate_identifier("gemini_model", &self.gemini_model)?;
+        if self.gemini_model.contains('/') || self.gemini_model.contains("..") {
+            return Err(BotConfigError::InvalidIdentifier("gemini_model"));
+        }
+        if self.ask_cooldown_seconds > MAX_ASK_COOLDOWN_SECONDS {
+            return Err(BotConfigError::InvalidTtl("ask_cooldown_seconds"));
+        }
 
         Ok(())
     }
 
     pub fn is_chat_allowed(&self, chat_id: i64) -> bool {
-        self.allowed_chat_ids.contains(&chat_id)
+        self.allowed_chat_ids.contains(&chat_id) || self.community_chat_ids.contains(&chat_id)
+    }
+
+    pub fn is_community_chat(&self, chat_id: i64) -> bool {
+        self.community_chat_ids.contains(&chat_id)
     }
 
     pub fn is_director(&self, chat_id: i64, user_id: i64) -> bool {
@@ -139,11 +173,14 @@ impl BotConfig {
     }
 
     pub fn can_create_or_cancel_task(&self, chat_id: i64, user_id: i64) -> bool {
-        self.is_chat_allowed(chat_id) && self.requester_user_ids.contains(&user_id)
+        self.allowed_chat_ids.contains(&chat_id) && self.requester_user_ids.contains(&user_id)
     }
 
     pub fn can_read_tasks(&self, chat_id: i64, user_id: i64) -> bool {
-        if !self.is_chat_allowed(chat_id) {
+        if self.is_community_chat(chat_id) && user_id > 0 {
+            return true;
+        }
+        if !self.allowed_chat_ids.contains(&chat_id) {
             return false;
         }
         user_id == self.director_user_id
@@ -153,20 +190,25 @@ impl BotConfig {
     }
 
     pub fn role_label(&self, chat_id: i64, user_id: i64) -> Option<&'static str> {
-        if !self.is_chat_allowed(chat_id) {
+        if !self.is_chat_allowed(chat_id) || user_id <= 0 {
             return None;
         }
         if self.is_director(chat_id, user_id) {
             return Some("director");
         }
-        if self.requester_user_ids.contains(&user_id) {
-            return Some("requester");
+        if self.allowed_chat_ids.contains(&chat_id) {
+            if self.requester_user_ids.contains(&user_id) {
+                return Some("requester");
+            }
+            if self.approver_user_ids.contains(&user_id) {
+                return Some("approver");
+            }
+            if self.viewer_user_ids.contains(&user_id) || user_id == self.director_user_id {
+                return Some("viewer");
+            }
         }
-        if self.approver_user_ids.contains(&user_id) {
-            return Some("approver");
-        }
-        if self.viewer_user_ids.contains(&user_id) || user_id == self.director_user_id {
-            return Some("viewer");
+        if self.is_community_chat(chat_id) {
+            return Some("community_viewer");
         }
         None
     }
@@ -237,6 +279,7 @@ mod tests {
         BotConfig {
             schema_version: 1,
             allowed_chat_ids: vec![-1001234567890],
+            community_chat_ids: vec![],
             director_chat_id: -1001234567890,
             director_user_id: 1001,
             approver_user_ids: vec![1002],
@@ -250,6 +293,9 @@ mod tests {
             scope_extension_ttl_seconds: DEFAULT_SCOPE_EXTENSION_TTL_SECONDS,
             scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             context_output_dir: None,
+            repo_root: None,
+            gemini_model: DEFAULT_GEMINI_MODEL.to_owned(),
+            ask_cooldown_seconds: DEFAULT_ASK_COOLDOWN_SECONDS,
         }
     }
 
@@ -278,5 +324,17 @@ mod tests {
         let mut config = sample_config();
         config.default_allowed_tools = vec!["*".to_owned()];
         assert_eq!(config.validate(), Err(BotConfigError::WildcardNotAllowed));
+    }
+
+    #[test]
+    fn community_chat_grants_read_only_role_without_management_rights() {
+        let mut config = sample_config();
+        config.community_chat_ids = vec![-100777];
+        assert!(config.is_chat_allowed(-100777));
+        assert!(config.can_read_tasks(-100777, 999999));
+        assert!(!config.can_create_or_cancel_task(-100777, 999999));
+        assert!(!config.can_create_or_cancel_task(-100777, 1003));
+        assert!(!config.is_director(-100777, 1001));
+        assert_eq!(config.role_label(-100777, 999999), Some("community_viewer"));
     }
 }

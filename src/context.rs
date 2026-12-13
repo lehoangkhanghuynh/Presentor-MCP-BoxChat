@@ -48,7 +48,8 @@ impl TaskStatus {
 impl TaskContext {
     pub fn load(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let contents = fs::read_to_string(path)?;
-        let context = serde_json::from_str(&contents)?;
+        let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        let context = serde_json::from_str(stripped)?;
         Ok(context)
     }
 
