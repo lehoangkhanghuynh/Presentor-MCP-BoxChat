@@ -267,12 +267,31 @@ fn parse_task_command(rest: &str) -> Result<BotCommand, GatewayError> {
             "task description exceeds 5,000 characters",
         ));
     }
+    if is_command_word(description) {
+        return Err(GatewayError::InvalidCommand(
+            "that looks like a command name, not a task. Use /status to list tasks, or /task <description of the work> to create one",
+        ));
+    }
 
     Ok(BotCommand::CreateTask {
         project_id,
         repository_id,
         description: description.to_owned(),
     })
+}
+
+/// A one-word description that is itself a command name (for example `/task status`)
+/// is almost certainly a mistyped command, so it must not create a task.
+fn is_command_word(description: &str) -> bool {
+    const COMMAND_WORDS: &[&str] = &[
+        "help", "start", "task", "project", "push", "status", "report", "ask", "explain", "ba",
+        "cancel", "approve", "reject",
+    ];
+    if description.contains(char::is_whitespace) {
+        return false;
+    }
+    let word = description.trim_start_matches('/').to_ascii_lowercase();
+    COMMAND_WORDS.contains(&word.as_str())
 }
 
 fn parse_project_command(rest: &str) -> Result<BotCommand, GatewayError> {
@@ -557,6 +576,29 @@ mod tests {
             BotGateway::authorize_and_parse(&config, &msg(-1001, 9999, "/status")),
             Err(GatewayError::UnauthorizedUser)
         );
+    }
+
+    #[test]
+    fn task_with_only_a_command_word_is_rejected() {
+        for text in [
+            "/task status",
+            "/task /status",
+            "/task Report",
+            "/task cancel",
+        ] {
+            assert!(
+                matches!(parse_command(text), Err(GatewayError::InvalidCommand(_))),
+                "{text} must not create a task"
+            );
+        }
+        assert!(matches!(
+            parse_command("/task status page shows wrong count"),
+            Ok(BotCommand::CreateTask { .. })
+        ));
+        assert!(matches!(
+            parse_command("/task Fix login"),
+            Ok(BotCommand::CreateTask { .. })
+        ));
     }
 
     #[test]
