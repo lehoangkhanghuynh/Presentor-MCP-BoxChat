@@ -3258,7 +3258,7 @@ mod tests {
             .approve_scope_extension(
                 "req-1",
                 "grant-bad",
-                Some(vec!["repositories.read_file".to_owned()]),
+                Some(vec!["checks.get_result".to_owned()]),
                 999,
                 -1001,
                 3_600,
