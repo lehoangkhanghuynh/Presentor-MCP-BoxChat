@@ -15,6 +15,7 @@ pub const DEFAULT_ASK_COOLDOWN_SECONDS: u64 = 20;
 const MAX_TASK_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_SCOPE_REQUEST_TTL_SECONDS: u64 = 24 * 60 * 60;
 const MAX_ASK_COOLDOWN_SECONDS: u64 = 3_600;
+const MAX_CONCURRENT_TASKS: usize = 4;
 
 fn default_task_ttl_seconds() -> u64 {
     DEFAULT_TASK_TTL_SECONDS
@@ -69,10 +70,40 @@ pub struct BotConfig {
     pub context_output_dir: Option<PathBuf>,
     #[serde(default)]
     pub repo_root: Option<PathBuf>,
+    #[serde(default)]
+    pub agent_runner: Option<CodexRunnerConfig>,
     #[serde(default = "default_gemini_model")]
     pub gemini_model: String,
     #[serde(default = "default_ask_cooldown_seconds")]
     pub ask_cooldown_seconds: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CodexRunnerConfig {
+    #[serde(default = "default_codex_executable")]
+    pub executable: PathBuf,
+    pub workspace_root: PathBuf,
+    #[serde(default = "default_max_concurrent_tasks")]
+    pub max_concurrent_tasks: usize,
+    #[serde(default)]
+    pub graphify_mcp: Option<GraphifyMcpConfig>,
+}
+
+/// Local Graphify MCP stdio adapter for a repository-local graph file.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GraphifyMcpConfig {
+    pub executable: PathBuf,
+    pub graph_path: PathBuf,
+}
+
+fn default_codex_executable() -> PathBuf {
+    PathBuf::from("codex")
+}
+
+fn default_max_concurrent_tasks() -> usize {
+    2
 }
 
 impl BotConfig {
@@ -124,6 +155,26 @@ impl BotConfig {
             .any(|repo| repo == &self.default_repository_id)
         {
             return Err(BotConfigError::DefaultRepositoryNotAllowed);
+        }
+
+        if let Some(runner) = &self.agent_runner {
+            if self.repo_root.is_none() {
+                return Err(BotConfigError::RunnerNeedsRepoRoot);
+            }
+            if self.context_output_dir.is_none() {
+                return Err(BotConfigError::RunnerNeedsContextDir);
+            }
+            if runner.executable.as_os_str().is_empty()
+                || runner.workspace_root.as_os_str().is_empty()
+                || runner.max_concurrent_tasks == 0
+                || runner.max_concurrent_tasks > MAX_CONCURRENT_TASKS
+                || runner.graphify_mcp.as_ref().is_some_and(|graphify| {
+                    graphify.executable.as_os_str().is_empty()
+                        || graphify.graph_path.as_os_str().is_empty()
+                })
+            {
+                return Err(BotConfigError::InvalidRunnerConfig);
+            }
         }
 
         if self.default_allowed_tools.is_empty() {
@@ -236,6 +287,9 @@ pub enum BotConfigError {
     DefaultRepositoryNotAllowed,
     WildcardNotAllowed,
     InvalidTtl(&'static str),
+    RunnerNeedsRepoRoot,
+    RunnerNeedsContextDir,
+    InvalidRunnerConfig,
 }
 
 impl std::fmt::Display for BotConfigError {
@@ -265,6 +319,17 @@ impl std::fmt::Display for BotConfigError {
                 formatter.write_str("wildcard tool patterns are not allowed")
             }
             Self::InvalidTtl(field) => write!(formatter, "{field} is outside allowed TTL bounds"),
+            Self::RunnerNeedsRepoRoot => {
+                formatter.write_str("agent_runner requires repo_root for the default repository")
+            }
+            Self::RunnerNeedsContextDir => {
+                formatter.write_str("agent_runner requires context_output_dir")
+            }
+            Self::InvalidRunnerConfig => {
+                formatter.write_str(
+                    "agent_runner executable, workspace_root, concurrency, and configured Graphify values are invalid",
+                )
+            }
         }
     }
 }
@@ -294,6 +359,7 @@ mod tests {
             scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             context_output_dir: None,
             repo_root: None,
+            agent_runner: None,
             gemini_model: DEFAULT_GEMINI_MODEL.to_owned(),
             ask_cooldown_seconds: DEFAULT_ASK_COOLDOWN_SECONDS,
         }

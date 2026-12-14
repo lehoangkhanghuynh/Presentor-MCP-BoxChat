@@ -1,4 +1,13 @@
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Component, Path},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::SystemTime,
+};
 
 use rmcp::{
     ServerHandler, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_handler,
@@ -15,11 +24,25 @@ const TASK_GET_TOOL: &str = "tasks.get";
 const TASK_PROGRESS_TOOL: &str = "tasks.report_progress";
 const MAX_PROGRESS_MESSAGE_LENGTH: usize = 2_000;
 const MAX_BLOCKER_LENGTH: usize = 1_000;
+const SCOPE_REQUEST_TOOL: &str = "permissions.request_scope_extension";
+const MAX_SCOPE_REASON_LENGTH: usize = 1_000;
+const REPOSITORY_READ_TOOL: &str = "repositories.read_file";
+const MAX_REPOSITORY_FILE_BYTES: usize = 64 * 1024;
+const SUPPORTED_SCOPE_TOOLS: &[&str] = &[
+    "tasks.get",
+    "tasks.report_progress",
+    "repositories.read_file",
+    "repositories.list_changes",
+    "repositories.create_pull_request",
+    "checks.run",
+    "checks.get_result",
+];
 
 #[derive(Clone)]
 pub struct TaskServer {
     context: Arc<TaskContext>,
     store: TaskStore,
+    request_sequence: Arc<AtomicU64>,
 }
 
 #[tool_router]
@@ -30,6 +53,7 @@ impl TaskServer {
         Ok(Self {
             context: Arc::new(context),
             store,
+            request_sequence: Arc::new(AtomicU64::new(1)),
         })
     }
 
@@ -54,6 +78,137 @@ impl TaskServer {
             "branch": task.branch,
             "acceptance_criteria": task.acceptance_criteria,
             "latest_progress": latest_progress,
+        }))
+    }
+
+    #[tool(
+        name = "repositories.read_file",
+        description = "Read a bounded UTF-8 file from the current task's isolated repository workspace."
+    )]
+    async fn read_repository_file(
+        &self,
+        Parameters(input): Parameters<ReadFileInput>,
+    ) -> CallToolResult {
+        let snapshot = match self.authorize_tool(REPOSITORY_READ_TOOL).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error,
+        };
+        if let Err(message) = validate_repository_path(&input.path) {
+            return tool_error("INVALID_ARGUMENT", message);
+        }
+        if !self.context.allows_tool(REPOSITORY_READ_TOOL) {
+            let now = match SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                Ok(duration) => duration.as_secs(),
+                Err(_) => {
+                    return tool_error("INTERNAL_ERROR", "System clock could not be validated.");
+                }
+            };
+            match self
+                .store
+                .active_grant_allows_path(
+                    &self.context.task_id,
+                    &self.context.agent_id,
+                    &input.path,
+                    now,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return tool_error(
+                        "NOT_AUTHORIZED",
+                        "The requested path is outside the approved file scope.",
+                    );
+                }
+                Err(error) => {
+                    eprintln!("Could not verify file scope grant: {error}");
+                    return tool_error(
+                        "STORAGE_ERROR",
+                        "Could not verify the approved file scope.",
+                    );
+                }
+            }
+        }
+        let Some(workspace_root) = self.context.workspace_root.as_deref() else {
+            return tool_error(
+                "WORKSPACE_UNAVAILABLE",
+                "No isolated task workspace is configured.",
+            );
+        };
+        let root = match std::fs::canonicalize(workspace_root) {
+            Ok(root) => root,
+            Err(_) => {
+                return tool_error(
+                    "WORKSPACE_UNAVAILABLE",
+                    "The task workspace is unavailable.",
+                );
+            }
+        };
+        let target = match std::fs::canonicalize(root.join(&input.path)) {
+            Ok(target) if target.starts_with(&root) => target,
+            Ok(_) => {
+                return tool_error(
+                    "PATH_OUTSIDE_WORKSPACE",
+                    "The requested file resolves outside the task workspace.",
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return tool_error(
+                    "RESOURCE_NOT_FOUND",
+                    "The requested file does not exist in the task workspace.",
+                );
+            }
+            Err(_) => {
+                return tool_error(
+                    "RESOURCE_UNAVAILABLE",
+                    "The requested file could not be opened.",
+                );
+            }
+        };
+        let metadata = match std::fs::metadata(&target) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                return tool_error(
+                    "INVALID_RESOURCE",
+                    "The requested path is not a regular file.",
+                );
+            }
+            Err(_) => {
+                return tool_error(
+                    "RESOURCE_UNAVAILABLE",
+                    "The requested file could not be inspected.",
+                );
+            }
+        };
+        if metadata.len() > MAX_REPOSITORY_FILE_BYTES as u64 {
+            return tool_error("RESOURCE_TOO_LARGE", "Files are limited to 65,536 bytes.");
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        if File::open(&target)
+            .and_then(|file| {
+                file.take((MAX_REPOSITORY_FILE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+            })
+            .is_err()
+        {
+            return tool_error(
+                "RESOURCE_UNAVAILABLE",
+                "The requested file could not be read.",
+            );
+        }
+        if bytes.len() > MAX_REPOSITORY_FILE_BYTES {
+            return tool_error("RESOURCE_TOO_LARGE", "Files are limited to 65,536 bytes.");
+        }
+        let content = match String::from_utf8(bytes) {
+            Ok(content) => content,
+            Err(_) => return tool_error("INVALID_ENCODING", "Only UTF-8 text files can be read."),
+        };
+        let bytes_read = content.len();
+        CallToolResult::structured(json!({
+            "path": input.path,
+            "content": content,
+            "bytes_read": bytes_read,
+            "repository_id": snapshot.task.repository_id,
         }))
     }
 
@@ -100,6 +255,66 @@ impl TaskServer {
             "durability": receipt.durability,
             "reported_at_unix": receipt.reported_at_unix,
         }))
+    }
+
+    #[tool(
+        name = "permissions.request_scope_extension",
+        description = "Request additional named tools for this task. Access remains denied until the configured director approves."
+    )]
+    async fn request_scope_extension(
+        &self,
+        Parameters(input): Parameters<ScopeExtensionInput>,
+    ) -> CallToolResult {
+        let snapshot = match self.authorize_tool(SCOPE_REQUEST_TOOL).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error,
+        };
+        if let Err(message) = input.validate(&self.context.repository_id) {
+            return tool_error("INVALID_ARGUMENT", message);
+        }
+        let now_unix = match SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs(),
+            Err(_) => return tool_error("INTERNAL_ERROR", "System clock could not be validated."),
+        };
+        let request_id = scope_request_id(
+            now_unix,
+            self.request_sequence.fetch_add(1, Ordering::Relaxed),
+        );
+        let request = crate::storage::NewScopeExtensionRequest {
+            request_id: request_id.clone(),
+            task_id: self.context.task_id.clone(),
+            agent_id: self.context.agent_id.clone(),
+            repository_id: snapshot.task.repository_id,
+            workspace_id: snapshot.task.workspace_id,
+            requested_tools: input.requested_tools,
+            resource_constraints: crate::storage::ResourceConstraints {
+                repository_id: input.resource_constraints.repository_id,
+                paths: input.resource_constraints.paths,
+                check_ids: input.resource_constraints.check_ids,
+            },
+            reason: input.reason,
+            expires_at_unix: now_unix.saturating_add(self.context.scope_request_ttl_seconds),
+            correlation_id: format!("corr-{request_id}"),
+        };
+        match self
+            .store
+            .create_scope_extension_request(request, now_unix)
+            .await
+        {
+            Ok(record) => CallToolResult::structured(json!({
+                "request_id": record.request_id,
+                "status": record.status,
+                "expires_at_unix": record.expires_at_unix,
+                "message": "Request is pending director approval; no additional access has been granted."
+            })),
+            Err(error) => {
+                eprintln!("Could not persist scope extension request: {error}");
+                tool_error(
+                    "STORAGE_ERROR",
+                    "Could not persist the scope extension request.",
+                )
+            }
+        }
     }
 }
 
@@ -153,6 +368,10 @@ impl TaskServer {
             ));
         }
 
+        if tool_name == SCOPE_REQUEST_TOOL {
+            return Ok(snapshot);
+        }
+
         if self.context.allows_tool(tool_name) {
             return Ok(snapshot);
         }
@@ -187,6 +406,30 @@ pub enum ProgressStatus {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ReadFileInput {
+    /// Normalized path relative to the isolated task workspace.
+    pub path: String,
+}
+
+fn validate_repository_path(path: &str) -> Result<(), &'static str> {
+    let parsed = Path::new(path);
+    if path.trim().is_empty()
+        || path.chars().count() > 512
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains('\0')
+        || parsed.is_absolute()
+        || !parsed
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err("path must be a normalized relative path inside the task workspace");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProgressInput {
     /// Current state of work on the assigned task.
     pub status: ProgressStatus,
@@ -194,6 +437,80 @@ pub struct ProgressInput {
     pub message: String,
     /// Required when status is `blocked`.
     pub blocker: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeExtensionInput {
+    pub requested_tools: Vec<String>,
+    pub resource_constraints: ScopeResourceConstraints,
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeResourceConstraints {
+    pub repository_id: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub check_ids: Vec<String>,
+}
+
+impl ScopeExtensionInput {
+    fn validate(&self, task_repository: &str) -> Result<(), &'static str> {
+        if self.requested_tools.is_empty() {
+            return Err("at least one requested tool is required");
+        }
+        if self
+            .requested_tools
+            .iter()
+            .any(|tool| tool.contains('*') || !SUPPORTED_SCOPE_TOOLS.contains(&tool.as_str()))
+        {
+            return Err("requested tools must be supported named tools without wildcards");
+        }
+        if self.resource_constraints.repository_id != task_repository {
+            return Err("resource_constraints.repository_id must match the task repository");
+        }
+        if self.reason.trim().is_empty() || self.reason.chars().count() > MAX_SCOPE_REASON_LENGTH {
+            return Err("reason must contain 1..=1,000 characters");
+        }
+        if self.resource_constraints.paths.len() > 50
+            || self.resource_constraints.check_ids.len() > 50
+        {
+            return Err("at most 50 paths and 50 check IDs may be requested");
+        }
+        for path in &self.resource_constraints.paths {
+            let parsed = Path::new(path);
+            if path.trim().is_empty()
+                || path.chars().count() > 512
+                || path.contains('\\')
+                || path.starts_with('/')
+                || path.as_bytes().get(1) == Some(&b':')
+                || parsed.is_absolute()
+                || parsed.components().any(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+            {
+                return Err(
+                    "requested paths must be normalized relative paths inside the task workspace",
+                );
+            }
+        }
+        if self.resource_constraints.check_ids.iter().any(|check| {
+            check.trim().is_empty() || check.contains('*') || check.chars().count() > 128
+        }) {
+            return Err("check IDs must be named values of at most 128 characters");
+        }
+        Ok(())
+    }
+}
+
+fn scope_request_id(now_unix: u64, sequence: u64) -> String {
+    format!("req-{now_unix}-{}-{sequence}", std::process::id())
 }
 
 impl ProgressInput {
@@ -260,6 +577,8 @@ mod tests {
                 .map(|tool| (*tool).to_owned())
                 .collect(),
             expires_at_unix,
+            scope_request_ttl_seconds: 3_600,
+            workspace_root: None,
         }
     }
 

@@ -223,6 +223,40 @@ impl<A: TelegramApi> TelegramBotRunner<A> {
             }
         }
 
+        match self
+            .orchestrator
+            .pending_scope_extension_notifications()
+            .await
+        {
+            Ok(requests) => {
+                for request in requests {
+                    let reply = OutboundReply {
+                        chat_id: self.orchestrator.scope_extension_notification_chat(),
+                        reply_to_message_id: None,
+                        text: Orchestrator::format_scope_extension_prompt(&request),
+                    };
+                    match self.api.send_message(&reply).await {
+                        Ok(()) => {
+                            if let Err(error) = self
+                                .orchestrator
+                                .mark_scope_extension_notification_sent(&request.request_id)
+                                .await
+                            {
+                                eprintln!(
+                                    "Could not mark scope request notification as sent: {error}"
+                                );
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "Failed to deliver scope request {} to director chat: {error}",
+                            request.request_id
+                        ),
+                    }
+                }
+            }
+            Err(error) => eprintln!("Could not load pending scope request notifications: {error}"),
+        }
+
         Ok(count)
     }
 
@@ -415,6 +449,7 @@ mod tests {
             scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             context_output_dir: None,
             repo_root: None,
+            agent_runner: None,
             gemini_model: DEFAULT_GEMINI_MODEL.to_owned(),
             ask_cooldown_seconds: DEFAULT_ASK_COOLDOWN_SECONDS,
         }

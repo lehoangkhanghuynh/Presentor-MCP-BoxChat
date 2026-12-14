@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Kết nối AI provider</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #111827; color: #f9fafb; }
+    main { width: min(92vw, 34rem); box-sizing: border-box; padding: 2rem; border: 1px solid #374151; border-radius: 1rem; background: #1f2937; }
+    h1 { margin-top: 0; font-size: 1.5rem; }
+    p { color: #d1d5db; line-height: 1.5; }
+    label { display: block; margin: 1rem 0 .35rem; font-weight: 600; }
+    input, select, button { box-sizing: border-box; width: 100%; min-height: 2.8rem; padding: .65rem; border: 1px solid #6b7280; border-radius: .45rem; font: inherit; }
+    input, select { background: #111827; color: #f9fafb; }
+    button { margin-top: 1.3rem; border: 0; background: #2563eb; color: white; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #message { min-height: 1.5rem; overflow-wrap: anywhere; }
+    .note { font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Kết nối AI provider</h1>
+    <p>Chọn provider và nhập API key của tenant. Key được gửi trực tiếp tới dịch vụ qua HTTPS và được mã hóa trước khi lưu.</p>
+    <form action="/api/credentials" method="post" autocomplete="off">
+      <label for="invite">Mã thiết lập một lần</label>
+      <input id="invite" name="invite_code" required maxlength="64" pattern="[a-fA-F0-9]{64}" autocomplete="one-time-code">
+
+      <label for="provider">Nhà cung cấp</label>
+      <select id="provider" name="provider" required>
+        <option value="openai">OpenAI</option>
+        <option value="gemini">Gemini</option>
+        <option value="anthropic">Anthropic</option>
+      </select>
+
+      <label for="model">Model</label>
+      <input id="model" name="model" required maxlength="128" autocomplete="off">
+
+      <label for="api-key">API key</label>
+      <input id="api-key" name="api_key" type="password" required maxlength="4096" autocomplete="new-password" spellcheck="false">
+
+      <button id="submit" type="submit">Lưu kết nối</button>
+    </form>
+    <p class="note">Mã thiết lập chỉ dùng được một lần. Không gửi API key vào Telegram hoặc cho agent; agent không cần biết key.</p>
+  </main>
+</body>
+</html>

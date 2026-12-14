@@ -15,6 +15,7 @@ use crate::{
     context::{TaskContext, TaskStatus},
     gateway::{AuthorizedCommand, BotCommand, BotGateway, GatewayError, IncomingTelegramMessage},
     repo_context::build_repo_snapshot,
+    runner::CodexTaskRunner,
     storage::{
         CancelTaskOutcome, NewAuditEvent, NewOrchestratedTask, NewScopeExtensionRequest,
         OrchestratedTaskSummary, ResourceConstraints, ScopeExtensionRequestRecord, StoreError,
@@ -60,17 +61,24 @@ pub struct Orchestrator {
     sequence: AtomicU64,
     ba_agent: Option<Arc<dyn BaAgent>>,
     ask_last_seen: Mutex<HashMap<i64, u64>>,
+    runner: Option<Arc<CodexTaskRunner>>,
 }
 
 impl Orchestrator {
     pub fn new(config: BotConfig, store: TaskStore) -> Result<Self, Box<dyn std::error::Error>> {
         config.validate()?;
+        let runner = if config.agent_runner.is_some() {
+            Some(Arc::new(CodexTaskRunner::new(&config, store.clone())?))
+        } else {
+            None
+        };
         Ok(Self {
             config,
             store,
             sequence: AtomicU64::new(1),
             ba_agent: None,
             ask_last_seen: Mutex::new(HashMap::new()),
+            runner,
         })
     }
 
@@ -85,6 +93,29 @@ impl Orchestrator {
 
     pub fn store(&self) -> &TaskStore {
         &self.store
+    }
+
+    pub fn scope_extension_notification_chat(&self) -> i64 {
+        self.config.director_chat_id
+    }
+
+    pub async fn pending_scope_extension_notifications(
+        &self,
+    ) -> Result<Vec<ScopeExtensionRequestRecord>, StoreError> {
+        let now_unix = current_unix_time().map_err(StoreError::Io)?;
+        self.store
+            .pending_scope_extension_notifications(now_unix)
+            .await
+    }
+
+    pub async fn mark_scope_extension_notification_sent(
+        &self,
+        request_id: &str,
+    ) -> Result<bool, StoreError> {
+        let now_unix = current_unix_time().map_err(StoreError::Io)?;
+        self.store
+            .mark_scope_extension_notification_sent(request_id, now_unix)
+            .await
     }
 
     pub async fn handle_message(&self, message: &IncomingTelegramMessage) -> Option<OutboundReply> {
@@ -341,6 +372,9 @@ impl Orchestrator {
                 "Task rejected: repository '{repository_id}' is not in allowed_repositories."
             );
         }
+        if self.runner.is_some() && repository_id != self.config.default_repository_id {
+            return "Task rejected: the configured agent runner maps only the default repository to a local checkout.".to_owned();
+        }
 
         let task_id = self.next_id("task", now_unix);
         let correlation_id = self.next_id("corr", now_unix);
@@ -381,6 +415,7 @@ impl Orchestrator {
             Err(error) => return format!("Could not create task: {error}"),
         };
 
+        let mut task_context_for_runner = None;
         let context_note = if let Some(dir) = &self.config.context_output_dir {
             let context = TaskContext {
                 schema_version: 1,
@@ -395,9 +430,14 @@ impl Orchestrator {
                 acceptance_criteria: summary.task.acceptance_criteria.clone(),
                 allowed_tools: summary.allowed_tools.clone(),
                 expires_at_unix: summary.expires_at_unix,
+                scope_request_ttl_seconds: self.config.scope_request_ttl_seconds,
+                workspace_root: None,
             };
             match write_task_context_file(dir, &context) {
-                Ok(()) => format!("\nContext file written for task {}.", summary.task.task_id),
+                Ok(()) => {
+                    task_context_for_runner = Some(context);
+                    format!("\nContext file written for task {}.", summary.task.task_id)
+                }
                 Err(error) => {
                     eprintln!("Failed to write task context file: {error}");
                     "\nWarning: task recorded in SQLite, but context file write failed.".to_owned()
@@ -406,6 +446,10 @@ impl Orchestrator {
         } else {
             String::new()
         };
+
+        if let (Some(runner), Some(context)) = (&self.runner, task_context_for_runner) {
+            runner.start(context);
+        }
 
         format!(
             "Task created\n\
@@ -534,9 +578,14 @@ impl Orchestrator {
                 task_id,
                 revoked_grants,
                 revoked_requests,
-            }) => format!(
-                "Task '{task_id}' cancelled. Revoked {revoked_grants} active grant(s) and {revoked_requests} pending request(s)."
-            ),
+            }) => {
+                if let Some(runner) = &self.runner {
+                    runner.cancel(&task_id);
+                }
+                format!(
+                    "Task '{task_id}' cancelled. Revoked {revoked_grants} active grant(s) and {revoked_requests} pending request(s)."
+                )
+            }
             Ok(CancelTaskOutcome::AlreadyTerminal { task_id, status }) => {
                 format!("Task '{task_id}' is already in terminal state '{status}'.")
             }
@@ -878,6 +927,7 @@ mod tests {
             scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             context_output_dir: None,
             repo_root: None,
+            agent_runner: None,
             gemini_model: DEFAULT_GEMINI_MODEL.to_owned(),
             ask_cooldown_seconds: DEFAULT_ASK_COOLDOWN_SECONDS,
         }

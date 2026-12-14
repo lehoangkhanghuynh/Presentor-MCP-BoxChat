@@ -2,9 +2,17 @@
 
 **Status:** Initial design  
 **Scope:** First version of the MCP interface owned by this project  
-**Implementation:** Rust stdio prototype; `tasks.get` and
-`tasks.report_progress` implemented with bounded SQLite persistence; remaining
-tools not implemented
+**Implementation:** Rust stdio prototype. `tasks.get`,
+`tasks.report_progress`, and `permissions.request_scope_extension` are
+implemented with bounded SQLite persistence. The server enforces approved scope
+grants. The Telegram orchestrator creates tasks and context files, processes
+director decisions, and delivers pending scope-extension prompts (see
+`README.md`).
+
+**Tenancy:** the SQLite schema (v4) tags every row with a `tenant_id` and the
+store enforces it, so a session can only read or change its own tenant's tasks,
+progress, scope requests, and grants. The task context does not carry a tenant
+yet; until it does, the MCP server runs as the `default` tenant.
 
 This document defines the first tool contract for the project's own MCP
 service. It does not configure or depend on an MCP server from another
@@ -35,11 +43,18 @@ Telegram Bot -> Orchestrator -> Agent Runner -> Project MCP Service
 - The **Telegram bot** authenticates the configured chat and sender before
   accepting management commands.
 - The **orchestrator** creates tasks, determines permissions, and assigns an
-  agent.
-- The **agent runner** starts an agent with a task-scoped identity and isolated
-  workspace. The agent edits code only inside that workspace using its
-  runner-provided workspace access; MCP does not expose a generic file-write
-  or shell tool.
+  agent. When `agent_runner` is configured, it starts Codex CLI in a task
+  worktree; otherwise it records the task and writes a context file for manual
+  startup.
+- The **agent runner** (optional) creates one Git worktree per task and invokes
+  Codex CLI with `workspace-write` sandboxing. Codex starts the task-scoped MCP
+  process through its stdio MCP configuration. The runner maps only the default
+  repository ID to `repo_root` and allows a configured 1–4 concurrent jobs
+  (default 2). Work is still manually divided into independent tasks; no
+  project-level dependencies or cross-agent coordination exist yet.
+  This host runner is development-only because Codex shares the orchestrator's
+  OS identity and may read files outside its writable worktree. Do not use it
+  with sensitive task data until container or service-account isolation exists.
 - The **project MCP service** authenticates that identity, authorizes each
   tool, validates inputs, and calls project-owned adapters.
 - **Provider adapters** use service-held credentials to access Git hosting and
@@ -66,11 +81,19 @@ Each agent session is bound to:
 | `expires_at` | Session expiry; expired sessions must be rejected. |
 
 This context is established outside tool input and must not be agent-editable.
-The exact authentication mechanism is a later deployment decision.
+The orchestrator writes it as `<task-id>.context.json` in `context_output_dir`
+(schema version 1; unknown fields are rejected). The exact authentication
+mechanism is a later deployment decision.
 
-The first prototype uses stdio transport. A trusted runner must launch one
-process per task and supply its context file outside the agent's writable
-workspace. The prototype does not expose a network listener or authenticate
+On every tool call the server checks, in order: the session has not expired;
+the bound task exists in SQLite; the task is in an active state (`assigned`,
+`running`, `blocked`, or `ready_for_review`); and the tool is in the context's
+`allowed_tools` or in the set of tools from active, unrevoked, unexpired scope
+grants for that task and agent.
+
+The server uses stdio transport. The optional runner supplies each MCP process
+with its task context and the shared SQLite path; both are outside the writable
+worktree. The MCP service does not expose a network listener or authenticate
 remote clients.
 
 Recommended task states:
@@ -83,6 +106,10 @@ queued -> assigned -> running -> ready_for_review -> completed
                     +-> failed
 ```
 
+The database accepts all of these states plus `queued`. The orchestrator
+currently creates tasks as `assigned` and sets `cancelled` on `/cancel`; nothing
+sets `failed` or `completed` yet.
+
 Only the orchestrator or an authorized human may create, assign, cancel, or
 complete a task. An agent may report `running`, `blocked`, or
 `ready_for_review`; it cannot mark its own task completed. The orchestrator
@@ -91,9 +118,9 @@ condition is satisfied.
 
 ## 4. Initial tool catalog
 
-The names and schemas below are proposed project-owned tool contracts. They
-should be versioned and validated against the MCP SDK. The first prototype
-implements only `tasks.get` and `tasks.report_progress`.
+The names and schemas below are project-owned tool contracts. They should be
+versioned with the MCP server. The current server implements the task tools,
+scope-extension requests, and `repositories.read_file`.
 
 ### `tasks.get`
 
@@ -177,10 +204,17 @@ Input:
 Rules:
 
 - `path` is relative to the workspace root.
-- Reject absolute paths, traversal segments, and paths resolving outside the
-  workspace, including through symbolic links.
-- Enforce a configured maximum response size and return an explicit error if
-  the file is binary, too large, or unavailable.
+- Reject absolute paths, traversal segments, backslashes, and paths resolving
+  outside the workspace, including through symbolic links.
+- The optional Codex runner supplies the isolated worktree root through its
+  trusted task context. Sessions without a configured workspace cannot use this
+  tool.
+- UTF-8 files are limited to 65,536 bytes. Binary, oversized, missing, and
+  unavailable files return explicit errors.
+- A tool included in the task's base allowlist can read any file inside its
+  worktree. A director-approved grant for this tool can read only exact paths
+  listed in that grant's resource constraints; an empty path list grants no
+  file access.
 
 ### `repositories.list_changes`
 
@@ -257,6 +291,15 @@ for review but cannot merge it.
 
 ### `permissions.request_scope_extension`
 
+**Status: implemented.** The MCP tool validates a task-bound request and stores
+it as `pending`. The Telegram orchestrator reads pending notifications from
+SQLite, sends the formatted prompt to the configured director group, and marks
+successful deliveries so they are not repeatedly sent after restart. A failed
+Telegram send remains pending for retry. If the process stops after Telegram
+accepts a message but before SQLite records delivery, the prompt may be sent
+again after restart. The director can `/approve` or `/reject` the exact request
+by ID.
+
 Ask the orchestrator to request additional, task-bound permissions from the
 configured director. This tool creates a pending approval request; it does not
 grant access.
@@ -278,12 +321,18 @@ Input:
 Rules:
 
 - The agent may request only named tools supported by the server; wildcards,
-  arbitrary commands, and unrestricted access are invalid.
+  arbitrary commands, and unrestricted access are invalid. The orchestrator's
+  supported list is `tasks.get`, `tasks.report_progress`,
+  `repositories.read_file`, `repositories.list_changes`,
+  `repositories.create_pull_request`, `checks.run`, and `checks.get_result`.
 - Resource constraints must be explicit and limited to the current task's
   authorized repository/workspace. Another repository or a separate task
   requires a separate task setup.
+- The request must carry a non-empty reason of at most 1,000 characters, and
+  `resource_constraints.repository_id` must equal the task's repository.
 - The server records the request and asks the configured director to approve
-  or reject it in the configured Telegram group.
+  or reject it in the configured Telegram group. A pending request expires
+  after `scope_request_ttl_seconds` (default 1 hour).
 - The response contains a `request_id` and `pending` status. The agent remains
   denied the requested access until approval is verified and recorded.
 - This request-only tool is available to an authenticated active task session
@@ -292,8 +341,11 @@ Rules:
 ## 5. Director approval for scope extensions
 
 The director may authorize an agent to go beyond the task's original scope by
-approving a specific scope-extension request in Telegram. A valid approval
-must meet all of these conditions:
+approving a specific scope-extension request in Telegram with
+`/approve <request-id> [tools=tool1,tool2]` (or `/reject <request-id> [reason]`).
+The approval path, grant storage, expiry, and enforcement in the MCP server are
+implemented, including the agent-side request tool and Telegram prompt. A valid
+approval must meet all of these conditions:
 
 1. The bot verifies both the configured Telegram group ID and the sender's
    configured director user ID. Being a group administrator or member alone
@@ -307,12 +359,17 @@ must meet all of these conditions:
 5. The orchestrator records the approval and issues a grant bound to the same
    task, agent, repository/workspace, and approved constraints.
 6. The grant expires at task completion or cancellation, or at its configured
-   expiry time, whichever comes first. The director or administrator may
-   revoke it earlier.
+   expiry time (`scope_extension_ttl_seconds`, default 1 hour and never longer
+   than the task TTL), whichever comes first. `/cancel` revokes the task's
+   active grants and pending requests. Revoking a single grant earlier is a
+   planned administrator action, not an existing command.
 
 The authorization check uses the union of the task's default permissions and
 its currently active approved grants. The server checks grants on each call;
 it must not trust an agent-supplied claim that an approval happened.
+
+Grants store their resource constraints (paths, check IDs), but they are not
+enforced yet because the tools that would use them are not implemented.
 
 A scope extension does not create a reusable role, persist to another task, or
 override system security policy. It cannot grant arbitrary shell execution,
@@ -328,9 +385,10 @@ support for consequential actions needs a separate explicit approval flow.
 | Requester | Create and inspect tasks through the bot; request cancellation. |
 | Agent session | Use only the tools granted for its bound task. |
 | Director | Approve or reject a specific task-scope extension in the configured group. |
-| Approver | Approve or reject other explicitly gated actions through the bot. |
+| Approver | Read task status and reports through the bot. Approval of other gated actions is planned; today only the director can approve or reject. |
+| Community viewer | Read task status and reports and use `/ask` from a configured community chat. No other command. |
 | Administrator | Configure allowlists and system policy through a separate,
-  authenticated administration path. |
+  authenticated administration path. Today this means editing `bot-config.json` and restarting the orchestrator. |
 
 An agent session is not a Telegram user role. Agent permissions are the
 intersection of its task scope, repository policy, and allowed tool set.
@@ -342,7 +400,9 @@ agent tool catalog.
 ## 7. Errors and audit events
 
 The service must return protocol-compatible tool errors for invalid or denied
-requests. At minimum, distinguish:
+requests. The prototype currently emits `INVALID_ARGUMENT`, `NOT_AUTHORIZED`,
+`SESSION_EXPIRED`, `STORAGE_ERROR`, and `INTERNAL_ERROR`. At minimum, the full
+contract distinguishes:
 
 - `UNAUTHENTICATED` — no valid agent session.
 - `SESSION_EXPIRED` — the task-scoped session expired.
@@ -362,6 +422,14 @@ remain failures; do not return empty or success-shaped fallback results.
 Record security-relevant tool calls with a correlation ID, task ID, agent ID,
 tool name, resource identifier, timestamp, and outcome. Do not record access
 tokens, secret values, or unnecessary full file contents.
+
+The `audit_events` table (correlation ID, task, agent, actor, role, chat, event
+type, resource, outcome, detail, timestamp) exists and currently records
+orchestrator events: `gateway.denied`, `task.created`, `task.cancelled`,
+`scope_extension.requested`, `scope_extension.approved`,
+`scope_extension.rejected`, `ba_agent.answered`, `ba_agent.failed`, and
+`ba_agent.rate_limited`. MCP tool calls are not audited yet. The table keeps
+the most recent 1,000 events.
 
 ## 8. Minimum contract tests
 
@@ -385,13 +453,16 @@ Before enabling write-capable or scope-extension tools, test that:
 ## 9. Decisions intentionally left open
 
 The initial implementation uses Rust, the official Rust MCP SDK, stdio
-transport, Docker, and GitHub as the planned provider. The provider adapter and
-orchestrator are not implemented yet. Remaining decisions include:
+transport, SQLite, Docker, and GitHub as the planned provider. The Telegram
+bot and orchestrator exist, and an optional local Codex CLI runner is available.
+Container-level isolation and the provider adapter are not implemented.
+Remaining decisions include:
 
 - MCP transport and service deployment model beyond the initial stdio
   prototype.
 - CI provider.
 - Audit coverage beyond persisted task metadata and progress reports.
 - Exact task duration, output-size, and resource limits.
-- Telegram group/user role configuration and administrator recovery process.
+- Administrator recovery process and a runtime (non-file) way to manage the
+  Telegram role allowlists.
 - Exact maximum lifetime for an approved scope extension.
