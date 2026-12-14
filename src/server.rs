@@ -1,5 +1,7 @@
 use std::{
-    path::Path,
+    fs::File,
+    io::Read,
+    path::{Component, Path},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -24,6 +26,8 @@ const MAX_PROGRESS_MESSAGE_LENGTH: usize = 2_000;
 const MAX_BLOCKER_LENGTH: usize = 1_000;
 const SCOPE_REQUEST_TOOL: &str = "permissions.request_scope_extension";
 const MAX_SCOPE_REASON_LENGTH: usize = 1_000;
+const REPOSITORY_READ_TOOL: &str = "repositories.read_file";
+const MAX_REPOSITORY_FILE_BYTES: usize = 64 * 1024;
 const SUPPORTED_SCOPE_TOOLS: &[&str] = &[
     "tasks.get",
     "tasks.report_progress",
@@ -74,6 +78,137 @@ impl TaskServer {
             "branch": task.branch,
             "acceptance_criteria": task.acceptance_criteria,
             "latest_progress": latest_progress,
+        }))
+    }
+
+    #[tool(
+        name = "repositories.read_file",
+        description = "Read a bounded UTF-8 file from the current task's isolated repository workspace."
+    )]
+    async fn read_repository_file(
+        &self,
+        Parameters(input): Parameters<ReadFileInput>,
+    ) -> CallToolResult {
+        let snapshot = match self.authorize_tool(REPOSITORY_READ_TOOL).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error,
+        };
+        if let Err(message) = validate_repository_path(&input.path) {
+            return tool_error("INVALID_ARGUMENT", message);
+        }
+        if !self.context.allows_tool(REPOSITORY_READ_TOOL) {
+            let now = match SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                Ok(duration) => duration.as_secs(),
+                Err(_) => {
+                    return tool_error("INTERNAL_ERROR", "System clock could not be validated.");
+                }
+            };
+            match self
+                .store
+                .active_grant_allows_path(
+                    &self.context.task_id,
+                    &self.context.agent_id,
+                    &input.path,
+                    now,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return tool_error(
+                        "NOT_AUTHORIZED",
+                        "The requested path is outside the approved file scope.",
+                    );
+                }
+                Err(error) => {
+                    eprintln!("Could not verify file scope grant: {error}");
+                    return tool_error(
+                        "STORAGE_ERROR",
+                        "Could not verify the approved file scope.",
+                    );
+                }
+            }
+        }
+        let Some(workspace_root) = self.context.workspace_root.as_deref() else {
+            return tool_error(
+                "WORKSPACE_UNAVAILABLE",
+                "No isolated task workspace is configured.",
+            );
+        };
+        let root = match std::fs::canonicalize(workspace_root) {
+            Ok(root) => root,
+            Err(_) => {
+                return tool_error(
+                    "WORKSPACE_UNAVAILABLE",
+                    "The task workspace is unavailable.",
+                );
+            }
+        };
+        let target = match std::fs::canonicalize(root.join(&input.path)) {
+            Ok(target) if target.starts_with(&root) => target,
+            Ok(_) => {
+                return tool_error(
+                    "PATH_OUTSIDE_WORKSPACE",
+                    "The requested file resolves outside the task workspace.",
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return tool_error(
+                    "RESOURCE_NOT_FOUND",
+                    "The requested file does not exist in the task workspace.",
+                );
+            }
+            Err(_) => {
+                return tool_error(
+                    "RESOURCE_UNAVAILABLE",
+                    "The requested file could not be opened.",
+                );
+            }
+        };
+        let metadata = match std::fs::metadata(&target) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                return tool_error(
+                    "INVALID_RESOURCE",
+                    "The requested path is not a regular file.",
+                );
+            }
+            Err(_) => {
+                return tool_error(
+                    "RESOURCE_UNAVAILABLE",
+                    "The requested file could not be inspected.",
+                );
+            }
+        };
+        if metadata.len() > MAX_REPOSITORY_FILE_BYTES as u64 {
+            return tool_error("RESOURCE_TOO_LARGE", "Files are limited to 65,536 bytes.");
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        if File::open(&target)
+            .and_then(|file| {
+                file.take((MAX_REPOSITORY_FILE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+            })
+            .is_err()
+        {
+            return tool_error(
+                "RESOURCE_UNAVAILABLE",
+                "The requested file could not be read.",
+            );
+        }
+        if bytes.len() > MAX_REPOSITORY_FILE_BYTES {
+            return tool_error("RESOURCE_TOO_LARGE", "Files are limited to 65,536 bytes.");
+        }
+        let content = match String::from_utf8(bytes) {
+            Ok(content) => content,
+            Err(_) => return tool_error("INVALID_ENCODING", "Only UTF-8 text files can be read."),
+        };
+        let bytes_read = content.len();
+        CallToolResult::structured(json!({
+            "path": input.path,
+            "content": content,
+            "bytes_read": bytes_read,
+            "repository_id": snapshot.task.repository_id,
         }))
     }
 
@@ -271,6 +406,30 @@ pub enum ProgressStatus {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct ReadFileInput {
+    /// Normalized path relative to the isolated task workspace.
+    pub path: String,
+}
+
+fn validate_repository_path(path: &str) -> Result<(), &'static str> {
+    let parsed = Path::new(path);
+    if path.trim().is_empty()
+        || path.chars().count() > 512
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains('\0')
+        || parsed.is_absolute()
+        || !parsed
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err("path must be a normalized relative path inside the task workspace");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProgressInput {
     /// Current state of work on the assigned task.
     pub status: ProgressStatus,
@@ -419,6 +578,7 @@ mod tests {
                 .collect(),
             expires_at_unix,
             scope_request_ttl_seconds: 3_600,
+            workspace_root: None,
         }
     }
 

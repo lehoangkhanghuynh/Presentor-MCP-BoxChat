@@ -449,6 +449,7 @@ mod tests {
             scope_request_ttl_seconds: DEFAULT_SCOPE_REQUEST_TTL_SECONDS,
             context_output_dir: None,
             repo_root: None,
+            agent_runner: None,
             gemini_model: DEFAULT_GEMINI_MODEL.to_owned(),
             ask_cooldown_seconds: DEFAULT_ASK_COOLDOWN_SECONDS,
         }

@@ -43,12 +43,16 @@ Telegram Bot -> Orchestrator -> Agent Runner -> Project MCP Service
 - The **Telegram bot** authenticates the configured chat and sender before
   accepting management commands.
 - The **orchestrator** creates tasks, determines permissions, and assigns an
-  agent. Today it records the task in SQLite and writes a context file; it does
-  not start an agent.
-- The **agent runner** (planned) starts an agent with a task-scoped identity and isolated
-  workspace. The agent edits code only inside that workspace using its
-  runner-provided workspace access; MCP does not expose a generic file-write
-  or shell tool.
+  agent. When `agent_runner` is configured, it starts Codex CLI in a task
+  worktree; otherwise it records the task and writes a context file for manual
+  startup.
+- The **agent runner** (optional) creates one Git worktree per task and invokes
+  Codex CLI with `workspace-write` sandboxing. Codex starts the task-scoped MCP
+  process through its stdio MCP configuration. The runner maps only the default
+  repository ID to `repo_root` and allows one active job.
+  This host runner is development-only because Codex shares the orchestrator's
+  OS identity and may read files outside its writable worktree. Do not use it
+  with sensitive task data until container or service-account isolation exists.
 - The **project MCP service** authenticates that identity, authorizes each
   tool, validates inputs, and calls project-owned adapters.
 - **Provider adapters** use service-held credentials to access Git hosting and
@@ -85,9 +89,9 @@ the bound task exists in SQLite; the task is in an active state (`assigned`,
 `allowed_tools` or in the set of tools from active, unrevoked, unexpired scope
 grants for that task and agent.
 
-The first prototype uses stdio transport. A trusted runner must launch one
-process per task and supply its context file outside the agent's writable
-workspace. The prototype does not expose a network listener or authenticate
+The server uses stdio transport. The optional runner supplies each MCP process
+with its task context and the shared SQLite path; both are outside the writable
+worktree. The MCP service does not expose a network listener or authenticate
 remote clients.
 
 Recommended task states:
@@ -112,9 +116,9 @@ condition is satisfied.
 
 ## 4. Initial tool catalog
 
-The names and schemas below are proposed project-owned tool contracts. They
-should be versioned and validated against the MCP SDK. The first prototype
-implements only `tasks.get` and `tasks.report_progress`.
+The names and schemas below are project-owned tool contracts. They should be
+versioned with the MCP server. The current server implements the task tools,
+scope-extension requests, and `repositories.read_file`.
 
 ### `tasks.get`
 
@@ -198,10 +202,17 @@ Input:
 Rules:
 
 - `path` is relative to the workspace root.
-- Reject absolute paths, traversal segments, and paths resolving outside the
-  workspace, including through symbolic links.
-- Enforce a configured maximum response size and return an explicit error if
-  the file is binary, too large, or unavailable.
+- Reject absolute paths, traversal segments, backslashes, and paths resolving
+  outside the workspace, including through symbolic links.
+- The optional Codex runner supplies the isolated worktree root through its
+  trusted task context. Sessions without a configured workspace cannot use this
+  tool.
+- UTF-8 files are limited to 65,536 bytes. Binary, oversized, missing, and
+  unavailable files return explicit errors.
+- A tool included in the task's base allowlist can read any file inside its
+  worktree. A director-approved grant for this tool can read only exact paths
+  listed in that grant's resource constraints; an empty path list grants no
+  file access.
 
 ### `repositories.list_changes`
 
@@ -441,7 +452,8 @@ Before enabling write-capable or scope-extension tools, test that:
 
 The initial implementation uses Rust, the official Rust MCP SDK, stdio
 transport, SQLite, Docker, and GitHub as the planned provider. The Telegram
-bot and orchestrator exist; the agent runner and provider adapter do not.
+bot and orchestrator exist, and an optional local Codex CLI runner is available.
+Container-level isolation and the provider adapter are not implemented.
 Remaining decisions include:
 
 - MCP transport and service deployment model beyond the initial stdio

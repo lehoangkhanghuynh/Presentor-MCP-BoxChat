@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +32,8 @@ pub struct TaskContext {
     pub expires_at_unix: u64,
     #[serde(default = "default_scope_request_ttl_seconds")]
     pub scope_request_ttl_seconds: u64,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -184,6 +189,7 @@ mod tests {
             allowed_tools: vec!["tasks.get".to_owned()],
             expires_at_unix: 200,
             scope_request_ttl_seconds: 3600,
+            workspace_root: None,
         }
     }
 

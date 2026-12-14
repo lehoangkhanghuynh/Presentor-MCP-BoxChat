@@ -128,10 +128,16 @@ CREATE INDEX IF NOT EXISTS idx_audit_events_task_time
 pub struct TaskStore {
     connection: Connection,
     tenant_id: Arc<str>,
+    database_path: Option<Arc<PathBuf>>,
 }
 
 impl TaskStore {
     pub async fn open(path: &Path) -> Result<Self, StoreError> {
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            std::env::current_dir().map_err(StoreError::Io)?.join(path)
+        };
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -139,10 +145,10 @@ impl TaskStore {
             fs::create_dir_all(parent).map_err(StoreError::Io)?;
         }
 
-        let connection = Connection::open(path)
+        let connection = Connection::open(&path)
             .await
             .map_err(StoreError::OpenDatabase)?;
-        Self::initialize(connection, true).await
+        Self::initialize(connection, true, Some(path)).await
     }
 
     #[cfg(test)]
@@ -150,12 +156,13 @@ impl TaskStore {
         let connection = Connection::open_in_memory()
             .await
             .map_err(StoreError::OpenDatabase)?;
-        Self::initialize(connection, false).await
+        Self::initialize(connection, false, None).await
     }
 
     async fn initialize(
         connection: Connection,
         require_delete_journal: bool,
+        database_path: Option<PathBuf>,
     ) -> Result<Self, StoreError> {
         let page_size_and_limit = connection
             .call(move |connection| {
@@ -231,6 +238,7 @@ impl TaskStore {
         Ok(Self {
             connection,
             tenant_id: Arc::from(DEFAULT_TENANT_ID),
+            database_path: database_path.map(Arc::new),
         })
     }
 
@@ -241,11 +249,16 @@ impl TaskStore {
         Ok(Self {
             connection: self.connection.clone(),
             tenant_id: Arc::from(tenant_id),
+            database_path: self.database_path.clone(),
         })
     }
 
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
+    }
+
+    pub fn database_path(&self) -> Option<&Path> {
+        self.database_path.as_deref().map(PathBuf::as_path)
     }
 
     pub async fn register_task(&self, context: &TaskContext) -> Result<(), StoreError> {
@@ -286,17 +299,21 @@ impl TaskStore {
                     [retention_cutoff],
                 )?;
 
-                let existing_tenant: Option<String> = transaction
+                let existing_task: Option<(String, String)> = transaction
                     .query_row(
-                        "SELECT tenant_id FROM tasks WHERE task_id = ?1",
+                        "SELECT tenant_id, status FROM tasks WHERE task_id = ?1",
                         [&task_id],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                match existing_tenant {
-                    Some(owner) if owner != tenant_id => {
+                match existing_task {
+                    Some((owner, _)) if owner != tenant_id => {
                         transaction.rollback()?;
                         return Ok(RegisterOutcome::OwnedByAnotherTenant);
+                    }
+                    Some((_, status)) if !is_active_agent_task_status(&status) => {
+                        transaction.rollback()?;
+                        return Ok(RegisterOutcome::Inactive);
                     }
                     Some(_) => {}
                     None => {
@@ -322,7 +339,10 @@ impl TaskStore {
                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)
                     ON CONFLICT(task_id) DO UPDATE SET
                         agent_id = excluded.agent_id,
-                        status = excluded.status,
+                        status = CASE
+                            WHEN tasks.agent_id = excluded.agent_id THEN tasks.status
+                            ELSE excluded.status
+                        END,
                         title = excluded.title,
                         description = excluded.description,
                         repository_id = excluded.repository_id,
@@ -333,9 +353,7 @@ impl TaskStore {
                         expires_at_unix = excluded.expires_at_unix,
                         updated_at_unix = excluded.updated_at_unix,
                         closed_at_unix = CASE
-                            WHEN tasks.status = 'ready_for_review'
-                                AND excluded.status = 'ready_for_review'
-                            THEN COALESCE(tasks.closed_at_unix, excluded.closed_at_unix)
+                            WHEN tasks.agent_id = excluded.agent_id THEN tasks.closed_at_unix
                             ELSE excluded.closed_at_unix
                         END
                     WHERE tasks.tenant_id = excluded.tenant_id
@@ -367,6 +385,7 @@ impl TaskStore {
             RegisterOutcome::Registered => Ok(()),
             RegisterOutcome::CapacityReached => Err(StoreError::TaskCapacityReached),
             RegisterOutcome::OwnedByAnotherTenant => Err(StoreError::DuplicateTaskId),
+            RegisterOutcome::Inactive => Err(StoreError::TaskNotActive),
         }
     }
 
@@ -1317,6 +1336,68 @@ impl TaskStore {
             .map_err(StoreError::Database)
     }
 
+    pub async fn active_grant_allows_path(
+        &self,
+        task_id: &str,
+        agent_id: &str,
+        path: &str,
+        now_unix: u64,
+    ) -> Result<bool, StoreError> {
+        let now_sqlite = to_sqlite_timestamp(now_unix)?;
+        let task_id = task_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let path = path.to_owned();
+        let tenant_id = self.tenant_id.to_string();
+        self.connection
+            .call(move |connection| {
+                let mut statement = connection.prepare(
+                    r#"
+                    SELECT g.granted_tools_json, g.resource_constraints_json
+                    FROM scope_grants g
+                    INNER JOIN tasks t ON t.task_id = g.task_id
+                    WHERE g.task_id = ?1
+                      AND g.agent_id = ?2
+                      AND g.tenant_id = ?4
+                      AND t.tenant_id = ?4
+                      AND g.revoked_at_unix IS NULL
+                      AND g.expires_at_unix > ?3
+                      AND t.status IN ('assigned', 'running', 'blocked', 'ready_for_review')
+                    "#,
+                )?;
+                let rows = statement
+                    .query_map(params![task_id, agent_id, now_sqlite, tenant_id], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                for row in rows {
+                    let (tools_json, constraints_json) = row?;
+                    let tools: Vec<String> = serde_json::from_str(&tools_json).map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })?;
+                    if !tools.iter().any(|tool| tool == "repositories.read_file") {
+                        continue;
+                    }
+                    let constraints: ResourceConstraints = serde_json::from_str(&constraints_json)
+                        .map_err(|err| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                1,
+                                rusqlite::types::Type::Text,
+                                Box::new(err),
+                            )
+                        })?;
+                    if constraints.paths.iter().any(|allowed| allowed == &path) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+            .map_err(StoreError::Database)
+    }
+
     pub async fn record_audit_event(&self, event: NewAuditEvent) -> Result<(), StoreError> {
         let tenant_id = self.tenant_id.to_string();
         self.connection
@@ -1598,6 +1679,7 @@ enum RegisterOutcome {
     Registered,
     CapacityReached,
     OwnedByAnotherTenant,
+    Inactive,
 }
 
 #[derive(Debug)]
@@ -2130,6 +2212,7 @@ mod tests {
             allowed_tools: vec!["tasks.get".to_owned(), "tasks.report_progress".to_owned()],
             expires_at_unix: u64::MAX,
             scope_request_ttl_seconds: 3_600,
+            workspace_root: None,
         }
     }
 

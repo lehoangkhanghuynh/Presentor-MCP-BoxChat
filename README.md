@@ -3,10 +3,10 @@
 Blueprint and early implementation of a Telegram-based management and reporting
 interface for software agents working on company code repositories.
 
-> **Project status:** Two Rust binaries exist today.
+> **Project status:** Three Rust binaries exist today.
 >
 > - **MCP stdio server** (`presentor_mcp_boxchat`): task-scoped MCP server with
->   `tasks.get`, `tasks.report_progress`, and
+>   `tasks.get`, `tasks.report_progress`, `repositories.read_file`, and
 >   `permissions.request_scope_extension`, SQLite persistence, and enforcement
 >   of director-approved scope grants.
 > - **Telegram bot and orchestrator** (`orchestrator`): long-polling bot with
@@ -14,12 +14,22 @@ interface for software agents working on company code repositories.
 >   approve/reject of scope extensions, an optional Gemini-backed `/ask` BA
 >   Agent, and SQLite audit events.
 >
-> Not implemented yet: the agent runner (nothing launches an agent or the MCP
-> server for a task automatically), isolated workspaces, the remaining MCP
-> tools (`repositories.*`, `checks.*`), GitHub/CI adapters, and automatic
+> The optional Codex CLI runner creates one task-specific Git worktree and
+> starts Codex with the task-scoped MCP server. It is disabled unless
+> `agent_runner` is configured and maps only `default_repository_id` to
+> `repo_root`.
+>
+> `provider-portal` serves an HTTPS credential-entry page for OpenAI, Gemini,
+> and Anthropic keys. Keys are encrypted in a separate database. Tenant group
+> routing and provider-backed task execution remain planned.
+>
+> Not implemented yet: mapping Telegram groups to tenants and routing task
+> execution through a tenant's stored provider, automatic recovery of interrupted runner jobs,
+> container-level runner isolation, the remaining MCP tools
+> (`repositories.list_changes`, pull requests, `checks.*`), GitHub/CI adapters, and automatic
 > Telegram notification of task progress or state changes. Scope-extension
 > requests are sent to the configured director group. The SQLite store is
-> tenant-aware (schema v4: every row has a `tenant_id`, and a tenant-scoped
+> task-store tenant-aware (schema v4: every row has a `tenant_id`, and a tenant-scoped
 > store handle limits all reads,
 > writes, and quotas to one tenant), but the bot configuration, gateway, and MCP
 > server still run as a single `default` tenant. This is a prototype, not a
@@ -92,8 +102,9 @@ orchestrator writes (when `context_output_dir` is configured).
 - **BA Agent (`/ask`):** Optional read-only explainer that answers questions
   about repository progress using tracked tasks and a bounded repository
   snapshot. It cannot change tasks, code, or permissions.
-- **Agent runner (planned):** Run agents in isolated workspaces, preferably one
-  branch or worktree per task, and start one MCP server process per task.
+- **Agent runner (optional):** When configured, run Codex in one task-specific
+  Git worktree and connect the task-scoped MCP server. It supports the default
+  repository mapping and runs one job at a time.
 - **MCP servers:** Expose narrowly scoped tools. Each agent receives only the
   tools and permissions needed for its task. These are components designed for
   this system, not MCP servers borrowed from another project.
@@ -114,7 +125,7 @@ Tool surface:
 | --- | --- | --- | --- |
 | `tasks.get` | Read task scope and acceptance criteria. | Read | Implemented |
 | `tasks.report_progress` | Validate and persist progress for the current task. | Task-scoped write | Implemented; SQLite |
-| `repositories.read_file` | Read an allowed file within the task workspace. | Read | Planned |
+| `repositories.read_file` | Read a bounded UTF-8 file within the task workspace. | Read | Implemented |
 | `repositories.list_changes` | Inspect the current task's changed files and diff summary. | Read | Planned |
 | `repositories.create_pull_request` | Publish the task branch for human review. | Explicit task-scoped write | Planned |
 | `checks.run` | Run an allowlisted validation in the isolated workspace. | Restricted execution | Planned |
@@ -192,8 +203,9 @@ What works today:
    the repository allowlist, creates the task (status `assigned`, branch
    `agent/<task-id>`, workspace `ws-<task-id>`, expiry from `task_ttl_seconds`),
    and writes `<task-id>.context.json` to `context_output_dir`.
-3. A trusted process starts the MCP server with that context file; an agent
-   connected to it calls `tasks.get` and `tasks.report_progress`.
+3. If `agent_runner` is configured, the runner creates a Git worktree and Codex
+   starts the MCP server with the trusted context file; otherwise an operator
+   starts the MCP server manually. The agent calls task-scoped MCP tools.
 4. Anyone with read access runs `/status` or `/report`; progress appears there
    when the agent reports it. The bot does not push progress messages yet.
 5. A requester can `/cancel` the task; its grants and pending requests are
@@ -258,9 +270,9 @@ uses this shape, filled from the latest stored progress report.
 - Start with least-privilege, read-only MCP tools where possible. The default
   tool set for new tasks is `tasks.get` and `tasks.report_progress`; wildcards
   are rejected in config and in `/approve`.
-- Isolate concurrent tasks with separate worktrees/branches and enforce task
-  timeouts and resource budgets. Task TTL is enforced (default 4 hours, maximum
-  7 days); worktree isolation depends on the agent runner, which is not built.
+- Isolate tasks with separate worktrees and enforce task timeouts. Task TTL is
+  enforced (default 4 hours, maximum 7 days); container-level CPU, memory and
+  process limits for the runner remain unimplemented.
 - Keep an audit trail of the requester, task, agent, tool actions, approvals,
   and outcomes. Do not log secrets. Today, gateway denials, task creation and
   cancellation, scope-request decisions, and `/ask` outcomes are recorded as
@@ -282,6 +294,8 @@ uses this shape, filled from the latest stored progress report.
 | `src/gateway.rs` | Command parsing and role authorization. |
 | `src/bot_config.rs` | Bot configuration schema and validation. |
 | `src/orchestrator.rs` | Command handlers and task/scope orchestration. |
+| `src/runner.rs` | Optional Codex CLI runner and per-task Git worktrees. |
+| `src/provider_portal.rs` | HTTPS tenant API credential intake and encrypted storage. |
 | `src/ai_explainer.rs` | Gemini-backed BA Agent. |
 | `src/repo_context.rs` | Bounded, secret-filtering repository snapshot for the BA Agent. |
 | `examples/` | Example bot config and task context (development only). |
@@ -308,10 +322,10 @@ one source of truth.
 ### MCP server
 
 The server uses the standard Rust MCP SDK for protocol handling and this
-project's own task tools and authorization checks. It uses MCP stdio: the
-trusted agent runner must start one server process per task and provide a
-task-context JSON file outside the agent's writable workspace. The server does
-not open a network port.
+project's own task tools and authorization checks. It uses MCP stdio: when the
+optional runner is enabled, Codex starts one server process for its task using
+the context JSON file outside the writable worktree. The server does not open a
+network port.
 
 The example context is for local development only:
 
@@ -356,8 +370,45 @@ Main `bot-config.json` fields (unknown fields are rejected):
 | `scope_extension_ttl_seconds` | Lifetime of an approved grant (default 3,600; not above the task TTL). |
 | `scope_request_ttl_seconds` | How long a pending request stays open (default 3,600; maximum 86,400). |
 | `context_output_dir` | Where per-task context files are written. |
-| `repo_root` | Repository directory used to build the `/ask` snapshot. |
+| `repo_root` | Local checkout for `/ask`; when `agent_runner` is set, it also maps to `default_repository_id`. |
+| `agent_runner` | Optional Codex CLI path and workspace root. Requires Codex CLI, Git, and the MCP server binary beside the orchestrator. |
 | `gemini_model`, `ask_cooldown_seconds` | BA Agent model and per-user cooldown (default 20; maximum 3,600). |
+
+To enable the runner, add this optional object to `bot-config.json`:
+
+```json
+{
+  "agent_runner": {
+    "executable": "codex",
+    "workspace_root": "run/workspaces"
+  }
+}
+```
+
+The configured `repo_root` must be a Git checkout for `default_repository_id`.
+Other allowlisted repository IDs cannot create tasks while this single-repo
+runner is enabled. The runner keeps worktrees after completion or cancellation
+for review and recovery; it runs one job at a time. A task left assigned when
+the orchestrator restarts is not automatically restarted yet.
+
+Install and authenticate Codex CLI as the OS account that runs the orchestrator
+before enabling this setting. The runner starts `codex exec` with
+`workspace-write` sandboxing and passes only a small OS environment allowlist;
+it does not pass the Telegram token or Gemini key in the process environment.
+The shared database path is supplied to the task's MCP server through Codex's
+MCP configuration.
+This host runner is for development only: Codex and the orchestrator use the
+same OS account, so shell access may still read files outside the task worktree,
+including the shared SQLite database. Keep it disabled for sensitive task data
+until container or service-account isolation is implemented. Jobs are not
+recovered after an orchestrator restart.
+
+Build both binaries before enabling the runner so the MCP server executable is
+beside the orchestrator:
+
+```powershell
+cargo build --bins --locked
+```
 
 ### Containers and storage
 
@@ -389,8 +440,7 @@ does not impose a total volume quota.
 
 ## Next implementation milestones
 
-1. Add the agent runner: provision a per-task context, start one MCP server
-   process per task, and use isolated workspaces and branches.
+1. Add recovery for interrupted runner jobs and container-level isolation.
 2. Implement safe repository reads, change listing, and allowlisted checks
    (`repositories.read_file`, `repositories.list_changes`, `checks.run`,
    `checks.get_result`).
