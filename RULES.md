@@ -1,7 +1,7 @@
 # Shared Agent Rules
 
 These rules apply to every coding agent working in this repository or on its
-planned Telegram/MCP system. Agent-specific entry points must follow this file
+Telegram/MCP system (Rust MCP server, Telegram bot, and orchestrator). Agent-specific entry points must follow this file
 and may add stricter guidance, but must not weaken these rules.
 
 ## 1. Work from an explicit task
@@ -19,7 +19,8 @@ and may add stricter guidance, but must not weaken these rules.
   source code, examples, chat messages, reports, or logs.
 - Use approved secret-management and runtime configuration mechanisms.
 - Do not transmit repository contents or secrets to unapproved external
-  services.
+  services. The only approved external services are the Telegram Bot API and,
+  for the optional `/ask` BA Agent, the Gemini API (see section 10).
 - Do not use Telegram as a place to store source code, secrets, or the official
   approval record.
 - Avoid printing environment variables or configuration values that may contain
@@ -66,8 +67,10 @@ and may add stricter guidance, but must not weaken these rules.
 - Preserve existing behavior unless the task explicitly asks to change it.
 - Add or update focused tests for behavior introduced or fixed when a test
   framework exists.
-- Run the smallest relevant validation available. Report commands and actual
-  results accurately.
+- Run the smallest relevant validation available. For Rust changes that is
+  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and
+  `cargo test`, the same checks CI runs. Report commands and actual results
+  accurately.
 - Surface failures and uncertainty. Never claim checks passed if they were not
   run or their output was inconclusive.
 - Do not add dependencies or broaden scope without a clear need.
@@ -117,9 +120,35 @@ and may add stricter guidance, but must not weaken these rules.
 
 - Use the configured SQLite database path and Compose named volume. Do not
   store task state in container logs, Telegram, or an agent-writable workspace.
-- The database is limited to 128 MiB, 500 task records, and 500 progress
-  reports. Do not raise these limits without director approval.
+- The database file is limited to 128 MiB. Each tenant is limited to 500 task
+  records, 500 progress reports, 500 scope-extension requests, and 1,000 audit
+  events. Do not raise these limits without director approval.
+- Every store query must be scoped to a tenant (`TaskStore::for_tenant`). Never
+  add a query that reads or writes rows without a `tenant_id` filter, and never
+  let one tenant's identifier, task, request, or grant be resolved from another
+  tenant's handle.
 - `ready_for_review` is treated as a closed task state and its records are
   removed after 90 days. Other task states are retained.
 - Do not manually delete, replace, or export the SQLite database without
-  explicit approval. The database is not yet a complete audit log or backup.
+  explicit approval. The database holds task state, progress, scope requests
+  and grants, and a bounded set of orchestrator audit events. It does not yet
+  record MCP tool calls and is not a complete audit log or backup.
+
+## 10. Telegram bot and BA Agent
+
+- Only chats in `allowed_chat_ids` and `community_chat_ids` may use the bot, and
+  only users with a configured role may run commands. Community chats are
+  read-only; do not add a chat to `community_chat_ids` without director
+  approval, because its members can read task status and reports.
+- Only the configured director, in the configured director group, may approve or
+  reject a scope extension. Do not add code paths that let another role,
+  an agent, or a bot-originated message approve.
+- Supply `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` only through environment
+  variables. Never put them in `bot-config.json`, examples, logs, or reports.
+- `/ask` sends task summaries and a bounded repository snapshot to the Gemini
+  API. Do not widen what is sent (more files, larger limits, files the snapshot
+  currently excludes such as `.env*`, keys, databases, and logs) or change the
+  provider without director approval. Keep `/ask` read-only: it must not create
+  tasks, change permissions, or call tools on a user's behalf.
+- Keep the per-user `/ask` cooldown and the audit events for `/ask` and for
+  denied gateway requests.
