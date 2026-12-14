@@ -83,6 +83,16 @@ pub struct CodexRunnerConfig {
     #[serde(default = "default_codex_executable")]
     pub executable: PathBuf,
     pub workspace_root: PathBuf,
+    #[serde(default)]
+    pub graphify_mcp: Option<GraphifyMcpConfig>,
+}
+
+/// Local Graphify MCP stdio adapter for a repository-local graph file.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GraphifyMcpConfig {
+    pub executable: PathBuf,
+    pub graph_path: PathBuf,
 }
 
 fn default_codex_executable() -> PathBuf {
@@ -149,6 +159,10 @@ impl BotConfig {
             }
             if runner.executable.as_os_str().is_empty()
                 || runner.workspace_root.as_os_str().is_empty()
+                || runner.graphify_mcp.as_ref().is_some_and(|graphify| {
+                    graphify.executable.as_os_str().is_empty()
+                        || graphify.graph_path.as_os_str().is_empty()
+                })
             {
                 return Err(BotConfigError::InvalidRunnerConfig);
             }
@@ -303,7 +317,9 @@ impl std::fmt::Display for BotConfigError {
                 formatter.write_str("agent_runner requires context_output_dir")
             }
             Self::InvalidRunnerConfig => {
-                formatter.write_str("agent_runner executable and workspace_root must not be empty")
+                formatter.write_str(
+                    "agent_runner executable, workspace_root, and configured Graphify values must not be empty",
+                )
             }
         }
     }

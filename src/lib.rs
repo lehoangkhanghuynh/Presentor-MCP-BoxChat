@@ -1,3 +1,4 @@
+pub mod agent_skills;
 pub mod ai_explainer;
 pub mod bot_config;
 pub mod context;

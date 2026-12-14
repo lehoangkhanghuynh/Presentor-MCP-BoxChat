@@ -59,6 +59,11 @@ Codex login. Per-tenant Telegram group mapping and provider-backed task
 execution are not implemented yet. A saved key is therefore not yet selected
 by a task runner.
 
+The Codex runner now supports the built-in Ponytail skill and an optional local
+Graphify MCP connection. This does not connect the tenant's selected provider
+key to a model runtime or register custom tenant MCP agents. See
+[`agent-skills.md`](agent-skills.md) for the exact setup and current boundary.
+
 The current encryption master key is supplied through an environment variable.
 This protects a copied credential database when the key is stored separately,
 but not against a compromised host or process that can read the environment.

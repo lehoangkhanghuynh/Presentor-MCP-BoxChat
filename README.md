@@ -23,6 +23,12 @@ interface for software agents working on company code repositories.
 > and Anthropic keys. Keys are encrypted in a separate database. Tenant group
 > routing and provider-backed task execution remain planned.
 >
+> The optional Codex runner now receives the built-in Ponytail Agent Skill.
+> Graphify can be connected through a configured local stdio MCP server and a
+> repository-local graph. Agent Skills use the portable `.agents/skills/`
+> layout. Tenant-selected model providers and tenant-registered MCP agents are
+> still planned; stored provider keys are not yet used by task execution.
+>
 > Not implemented yet: mapping Telegram groups to tenants and routing task
 > execution through a tenant's stored provider, automatic recovery of interrupted runner jobs,
 > container-level runner isolation, the remaining MCP tools
@@ -103,8 +109,10 @@ orchestrator writes (when `context_output_dir` is configured).
   about repository progress using tracked tasks and a bounded repository
   snapshot. It cannot change tasks, code, or permissions.
 - **Agent runner (optional):** When configured, run Codex in one task-specific
-  Git worktree and connect the task-scoped MCP server. It supports the default
-  repository mapping and runs one job at a time.
+  Git worktree and connect the task-scoped MCP server. Ponytail guidance is
+  included in each run. An optional local Graphify MCP server can provide
+  repository graph context. It supports the default repository mapping and runs
+  one job at a time.
 - **MCP servers:** Expose narrowly scoped tools. Each agent receives only the
   tools and permissions needed for its task. These are components designed for
   this system, not MCP servers borrowed from another project.
@@ -211,11 +219,12 @@ What works today:
 5. A requester can `/cancel` the task; its grants and pending requests are
    revoked and the agent's next tool call is denied.
 
-Planned, not implemented: launching the agent automatically, isolated
-workspaces, opening a pull/merge request, running checks, and automatic
-notification of state changes (`đang phân tích`, `đang sửa`, `đang kiểm thử`,
-`chờ review`, `bị chặn`). An authorized human reviews and merges any resulting
-change; production-impacting actions require a separate explicit approval.
+Planned, not implemented: coordinating multiple agents on one project,
+container-level runner isolation, opening a pull/merge request, running checks,
+and automatic notification of state changes (`đang phân tích`, `đang sửa`,
+`đang kiểm thử`, `chờ review`, `bị chặn`). An authorized human reviews and
+merges any resulting change; production-impacting actions require a separate
+explicit approval.
 
 ## BA Agent (`/ask`)
 
