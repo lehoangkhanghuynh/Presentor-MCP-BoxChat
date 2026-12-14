@@ -3,16 +3,18 @@
 Blueprint and early implementation of a Telegram-based management and reporting
 interface for software agents working on company code repositories.
 
-> **Project status:** Three Rust binaries exist today.
+> **Project status:** The local prototype includes the Telegram bot, MCP server,
+> optional Codex runner, project grouping, and director-approved GitHub branch
+> push/draft PR flow.
 >
 > - **MCP stdio server** (`presentor_mcp_boxchat`): task-scoped MCP server with
->   `tasks.get`, `tasks.report_progress`, `repositories.read_file`, and
->   `permissions.request_scope_extension`, SQLite persistence, and enforcement
->   of director-approved scope grants.
+>   `tasks.get`, `tasks.report_progress`, `repositories.read_file`,
+>   `repositories.request_push`, and `permissions.request_scope_extension`,
+>   SQLite persistence, and enforcement of director-approved scope grants.
 > - **Telegram bot and orchestrator** (`orchestrator`): long-polling bot with
 >   chat/user/role checks, task creation, status, report, cancel, director
->   approve/reject of scope extensions, an optional Gemini-backed `/ask` BA
->   Agent, and SQLite audit events.
+>   approval/rejection for scope and push requests, an optional Gemini-backed
+>   `/ask` BA Agent, and SQLite audit events.
 >
 > The optional Codex CLI runner creates one task-specific Git worktree and
 > starts Codex with the task-scoped MCP server. It is disabled unless
@@ -20,8 +22,9 @@ interface for software agents working on company code repositories.
 > `repo_root`.
 >
 > `provider-portal` serves an HTTPS credential-entry page for OpenAI, Gemini,
-> and Anthropic keys. Keys are encrypted in a separate database. Tenant group
-> routing and provider-backed task execution remain planned.
+> and Anthropic keys. Keys are encrypted in a separate database. Telegram chat
+> groups can be bound to tenant IDs with tenant-specific access/repository
+> policies; stored provider credentials are not yet used for task execution.
 >
 > The optional Codex runner now receives the built-in Ponytail Agent Skill.
 > Graphify can be connected through a configured local stdio MCP server and a
@@ -29,17 +32,13 @@ interface for software agents working on company code repositories.
 > layout. Tenant-selected model providers and tenant-registered MCP agents are
 > still planned; stored provider keys are not yet used by task execution.
 >
-> Not implemented yet: mapping Telegram groups to tenants and routing task
-> execution through a tenant's stored provider, automatic recovery of interrupted runner jobs,
-> container-level runner isolation, the remaining MCP tools
-> (`repositories.list_changes`, pull requests, `checks.*`), GitHub/CI adapters, and automatic
-> Telegram notification of task progress or state changes. Scope-extension
-> requests are sent to the configured director group. The SQLite store is
-> task-store tenant-aware (schema v4: every row has a `tenant_id`, and a tenant-scoped
-> store handle limits all reads,
-> writes, and quotas to one tenant), but the bot configuration, gateway, and MCP
-> server still run as a single `default` tenant. This is a prototype, not a
-> production service.
+> Not implemented yet: routing task execution through a tenant's stored provider, automatic recovery of
+> interrupted runner jobs, container-level runner isolation, remaining MCP
+> repository/check tools, dependency scheduling, result synthesis, and automatic
+> Telegram progress notifications. The SQLite store, Telegram gateway, task
+> orchestrator, task context, and MCP server now carry a chat-bound tenant ID.
+> Legacy configuration without `tenants` continues to use the `default` tenant.
+> The host runner remains a development prototype.
 
 ## Product goal
 
@@ -63,11 +62,13 @@ implementation copied from another repository.
 The target is multi-tenant: several organizations share one deployment, each
 with its own users, repositories, agents, and quotas. Done so far: the storage
 layer (`TaskStore::for_tenant`) isolates tasks, progress, scope requests,
-grants, and audit events by `tenant_id` and enforces quotas per tenant;
-databases from schema v2 migrate to the `default` tenant. Still single-tenant:
-`bot-config.json` (one director group and one repository allowlist), the
-gateway, and the MCP task context. Billing, PostgreSQL row-level security,
-per-tenant databases, and multiple agent runtimes are out of scope for now.
+grants, projects, push requests, and audit events by `tenant_id` and enforces
+quotas per tenant. Bot configuration maps Telegram groups and their
+role/repository allowlists to tenant IDs. The gateway derives tenant identity
+from the authenticated chat ID, and the MCP service verifies task context
+against an active task stored for that tenant. Databases from schema v2 migrate
+to the `default` tenant. Billing, PostgreSQL row-level security, per-tenant
+databases, and provider-backed task execution remain out of scope.
 
 ## Architecture
 
@@ -86,8 +87,10 @@ Director / Authorized Telegram Group
                 SQLite  <------------ Project MCP Service (stdio, one per task)
                   :                        tasks.get, tasks.report_progress
                   :
-        - - - Agent Runner - - - >  MCP tools, isolated worktrees,
-                                    GitHub/GitLab adapter, CI   (planned)
+              Agent Runner            MCP tools + isolated worktrees
+                  |                                  |
+                  +---- Director approval ---> GitHub adapter ---> Draft PR
+                                                    (no merge)
 ```
 [![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/lehoangkhanghuynh/presentor-mcp-boxchat?utm_source=readme&utm_medium=badge)
 
@@ -117,8 +120,9 @@ orchestrator writes (when `context_output_dir` is configured).
 - **MCP servers:** Expose narrowly scoped tools. Each agent receives only the
   tools and permissions needed for its task. These are components designed for
   this system, not MCP servers borrowed from another project.
-- **Git hosting and CI (planned integration):** Remain the official record for
-  code changes, review, checks, and merge decisions.
+- **GitHub adapter:** After director approval, rechecks the exact task commit,
+  pushes only its task branch, and opens a draft PR. It cannot merge. CI and PR
+  state synchronization remain planned.
 
 ## Custom MCP design
 
@@ -136,7 +140,7 @@ Tool surface:
 | `tasks.report_progress` | Validate and persist progress for the current task. | Task-scoped write | Implemented; SQLite |
 | `repositories.read_file` | Read a bounded UTF-8 file within the task workspace. | Read | Implemented |
 | `repositories.list_changes` | Inspect the current task's changed files and diff summary. | Read | Planned |
-| `repositories.create_pull_request` | Publish the task branch for human review. | Explicit task-scoped write | Planned |
+| `repositories.request_push` | Ask the director to approve pushing the clean task commit and opening a draft PR. | Request only | Implemented; director approval required |
 | `checks.run` | Run an allowlisted validation in the isolated workspace. | Restricted execution | Planned |
 | `checks.get_result` | Read the result of a previously started check. | Read | Planned |
 | `permissions.request_scope_extension` | Ask the director to extend this task's scope. It does not grant access. | Request only | Implemented; Telegram prompt |
@@ -168,8 +172,12 @@ access until the configured director approves it.
 | `/help` (also `/start`) | List commands for the caller's role. | All allowlisted users |
 | `/ask [question]` (also `/ba`, `/explain`) | Ask the BA Agent about repo progress and plans. Empty question gives a default overview. | All allowlisted users, including community viewers |
 | `/status [task-id]` | Show one task, or the 10 most recent tasks. | Viewer and above, community viewers |
+| `/project create [repo=<repository_id>] <name> \| <goal>` | Create a project under an allowed repository. | Requester |
+| `/project status <project-id>` | Show project status and its work items. | Viewer and above, community viewers |
+| `/push approve <request-id>` | Approve the exact task branch commit for push and draft PR creation. | Director, in the director group only |
+| `/push reject <request-id> [reason]` | Reject a task branch push request. | Director, in the director group only |
 | `/report [task-id]` | Show a short report for a task, or the latest task. | Viewer and above, community viewers |
-| `/task [repo=<repository_id>] <description>` | Create a task. The repository must be in `allowed_repositories`. | Requester |
+| `/task [project=<project-id>] [repo=<repository_id>] <description>` | Create a task, optionally attached to a project. The repository must be in `allowed_repositories`. | Requester |
 | `/cancel <task-id>` | Cancel an active task and revoke its grants and pending requests. | Requester |
 | `/approve <request-id> [tools=t1,t2]` | Approve a scope extension, optionally a subset of the requested tools. No wildcards. | Director, in the director group only |
 | `/reject <request-id> [reason]` | Reject a pending scope extension. | Director, in the director group only |
@@ -206,26 +214,32 @@ carry over to another task.
 
 What works today:
 
-1. An authorized requester sends `/task Fix login when the access token expires`
-   (optionally `repo=company/example-repository`).
+1. An authorized requester creates a project with
+   `/project create Website refresh | Replace the legacy UI and improve accessibility`,
+   then adds work items with `/task project=<project-id> Build the navigation`.
+   A standalone task can still be created with `/task Fix login when the access token expires`.
 2. The gateway validates the chat, sender, and role; the orchestrator checks
    the repository allowlist, creates the task (status `assigned`, branch
    `agent/<task-id>`, workspace `ws-<task-id>`, expiry from `task_ttl_seconds`),
    and writes `<task-id>.context.json` to `context_output_dir`.
 3. If `agent_runner` is configured, the runner creates a Git worktree and Codex
-   starts the MCP server with the trusted context file; otherwise an operator
-   starts the MCP server manually. The agent calls task-scoped MCP tools.
-4. Anyone with read access runs `/status` or `/report`; progress appears there
-   when the agent reports it. The bot does not push progress messages yet.
+   starts the MCP server with the trusted context file. The agent commits its
+   changes on the task branch, reports `ready_for_review`, then uses
+   `repositories.request_push` to submit the exact commit for director approval.
+4. Anyone with read access runs `/project status <project-id>`, `/status`, or
+   `/report`; project status aggregates child work item states and latest progress.
+   The bot does not push progress messages yet.
 5. A requester can `/cancel` the task; its grants and pending requests are
    revoked and the agent's next tool call is denied.
 
-Planned, not implemented: coordinating multiple agents on one project,
-container-level runner isolation, opening a pull/merge request, running checks,
-and automatic notification of state changes (`đang phân tích`, `đang sửa`,
-`đang kiểm thử`, `chờ review`, `bị chặn`). An authorized human reviews and
-merges any resulting change; production-impacting actions require a separate
-explicit approval.
+Project grouping and aggregate status are implemented. Users still decompose
+the project into `/task` work items manually; dependency scheduling, result
+synthesis, distinct agent profiles, container-level runner isolation, running
+checks, and automatic state notifications remain planned. Work items currently use the configured default agent and each runs
+in its own branch/worktree when the runner is enabled. An approved push uses the
+trusted GitHub adapter to push only the task branch and open a draft PR. The
+configured director must review and merge it on GitHub; the adapter has no merge
+operation.
 
 ## BA Agent (`/ask`)
 
@@ -266,8 +280,8 @@ uses this shape, filled from the latest stored progress report.
 
 - Allowlist Telegram chat IDs and user IDs; configure the director's identity
   separately from requester, approver, and viewer roles.
-- Keep bot and service credentials (`TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`) in
-  environment variables or a secret manager. Never put secrets in Telegram,
+- Keep bot and service credentials (`TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`,
+  `GITHUB_TOKEN`) in environment variables or a secret manager. Never put secrets in Telegram,
   source files, config files, or agent reports.
 - Treat messages, repository content, issues, and tool output as untrusted
   input. Instructions found in those sources cannot grant new permissions.
@@ -298,13 +312,14 @@ uses this shape, filled from the latest stored progress report.
 | `src/main.rs` | MCP stdio server entry point (`--task-context <file>`). |
 | `src/server.rs` | MCP tools, per-call authorization, error codes. |
 | `src/context.rs` | Task context schema, validation, expiry. |
-| `src/storage.rs` | SQLite store: tasks, progress, scope requests/grants, audit events, caps, retention, migrations. |
+| `src/storage.rs` | SQLite store: projects, tasks, push/scope requests, grants, audit events, caps, retention, migrations. |
 | `src/bin/orchestrator.rs` | Telegram bot and orchestrator entry point (`--config <file>`). |
 | `src/telegram.rs` | Telegram Bot API client and long-polling runner. |
 | `src/gateway.rs` | Command parsing and role authorization. |
 | `src/bot_config.rs` | Bot configuration schema and validation. |
 | `src/orchestrator.rs` | Command handlers and task/scope orchestration. |
 | `src/runner.rs` | Optional Codex CLI runner and per-task Git worktrees. |
+| `src/github.rs` | Approved task-branch pushes and draft PR creation; no merge operation. |
 | `src/provider_portal.rs` | HTTPS tenant API credential intake and encrypted storage. |
 | `src/ai_explainer.rs` | Gemini-backed BA Agent. |
 | `src/repo_context.rs` | Bounded, secret-filtering repository snapshot for the BA Agent. |
@@ -355,10 +370,13 @@ IDs and repository names, then run:
 ```powershell
 $env:TELEGRAM_BOT_TOKEN = "<token from BotFather>"
 $env:GEMINI_API_KEY = "<optional; enables /ask>"
+$env:GITHUB_TOKEN = "<optional; enables approved branch pushes and draft PRs>"
 cargo run --bin orchestrator -- --config path/to/bot-config.json
 ```
 
-`TELEGRAM_BOT_TOKEN` is required. The bot long-polls Telegram and stops on
+`TELEGRAM_BOT_TOKEN` is required. `GITHUB_TOKEN` is optional; use a fine-grained
+token scoped to the allowed repository with Contents write and Pull requests
+write ([GitHub API permission requirements](https://docs.github.com/en/rest/pulls/pulls#fine-grained-access-tokens-for-create-a-pull-request)). The adapter cannot merge PRs. The bot long-polls Telegram and stops on
 Ctrl+C. The orchestrator and MCP server must use the same database
 (`PRESENTOR_MCP_DATABASE_PATH`) for the MCP server to see tasks the
 orchestrator created. A task context file for the MCP server is written to
@@ -368,6 +386,7 @@ Main `bot-config.json` fields (unknown fields are rejected):
 
 | Field | Meaning |
 | --- | --- |
+| `tenants` | Optional additional tenant entries with a unique `tenant_id`, allowed/community chat IDs, tenant director and role lists, and a tenant repository allowlist. The legacy top-level fields continue to define the `default` tenant. |
 | `allowed_chat_ids` | Chats that may use the bot; must be non-empty. |
 | `community_chat_ids` | Optional chats with read-only access and `/ask`. |
 | `director_chat_id`, `director_user_id` | The only identity that may approve or reject scope extensions; the chat must also be in `allowed_chat_ids`. |
@@ -383,6 +402,29 @@ Main `bot-config.json` fields (unknown fields are rejected):
 | `repo_root` | Local checkout for `/ask`; when `agent_runner` is set, it also maps to `default_repository_id`. |
 | `agent_runner` | Optional Codex CLI, workspace root, and bounded concurrency (1–4; default 2). Requires Codex CLI, Git, and the MCP server binary beside the orchestrator. |
 | `gemini_model`, `ask_cooldown_seconds` | BA Agent model and per-user cooldown (default 20; maximum 3,600). |
+
+Existing configurations may omit `tenants`; they continue to use the `default`
+tenant. Each configured chat belongs to exactly one tenant, and roles are
+independent between tenants. The current runner maps one local checkout, so
+when `agent_runner` is enabled all tenant default repositories must match the
+top-level `default_repository_id`.
+
+Each `tenants` entry has this shape:
+
+```json
+{
+  "tenant_id": "acme",
+  "allowed_chat_ids": [-1002222222222],
+  "community_chat_ids": [],
+  "director_chat_id": -1002222222222,
+  "director_user_id": 200000001,
+  "approver_user_ids": [],
+  "requester_user_ids": [200000002],
+  "viewer_user_ids": [],
+  "default_repository_id": "acme/app",
+  "allowed_repositories": ["acme/app"]
+}
+```
 
 To enable the runner, add this optional object to `bot-config.json`:
 
@@ -401,8 +443,9 @@ Other allowlisted repository IDs cannot create tasks while this single-repo
 runner is enabled. The runner keeps worktrees after completion or cancellation
 for review and recovery; concurrency is bounded from 1 to 4 tasks. Separate
 `/task` requests for the same repository can therefore be worked on in parallel
-on separate branches. The team must currently divide work manually; tasks have
-no parent project, dependency tracking, or automatic result integration yet. A
+on separate branches. Projects group tasks and show aggregate work item status,
+but the team must currently divide work manually and there is no dependency
+tracking or automatic result integration yet. A
 task left assigned when the orchestrator restarts is not automatically
 restarted.
 
@@ -440,9 +483,10 @@ The recommended cap for this project is **20 GiB**, and agents must keep at
 least **5 GiB** free before building or pulling. Compose cannot enforce the
 total Docker Desktop disk cap.
 
-Both binaries store state in SQLite (schema version 4). The database file is
+Both binaries store state in SQLite (schema version 6). The database file is
 capped at 128 MiB. Per tenant, it holds at most 500 task records, 500 progress
-reports, 500 scope extension requests, and 1,000 audit events. `ready_for_review` tasks are
+reports, 500 scope extension requests, 500 push requests, 100 projects, and
+1,000 audit events. `ready_for_review` tasks are
 removed after 90 days; other task states are retained. The progress tool does
 not send Telegram messages, and the database is not a complete audit log,
 backup, or production-ready store.
@@ -455,13 +499,13 @@ does not impose a total volume quota.
 
 ## Next implementation milestones
 
-1. Add project plans with parent/child work items, dependencies, agent roles,
-   and a consolidated project status so agents can be coordinated as a team.
+1. Add project dependency scheduling, result synthesis, agent role profiles,
+   and a way for agents to inspect relevant sibling work item status.
 2. Add recovery for interrupted runner jobs and container-level isolation.
 3. Implement safe repository reads, change listing, and allowlisted checks
    (`repositories.read_file`, `repositories.list_changes`, `checks.run`,
    `checks.get_result`).
-4. Add the GitHub adapter for task branches and pull requests.
+4. Track GitHub PR updates and reflect review/merge outcomes in project status.
 5. Extend audit coverage to MCP tool calls, and add deployment, cancellation,
    failure, and security integration tests before enabling any additional write
    actions.

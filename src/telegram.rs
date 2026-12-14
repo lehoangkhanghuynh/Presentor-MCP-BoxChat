@@ -229,17 +229,20 @@ impl<A: TelegramApi> TelegramBotRunner<A> {
             .await
         {
             Ok(requests) => {
-                for request in requests {
+                for notification in requests {
                     let reply = OutboundReply {
-                        chat_id: self.orchestrator.scope_extension_notification_chat(),
+                        chat_id: notification.chat_id,
                         reply_to_message_id: None,
-                        text: Orchestrator::format_scope_extension_prompt(&request),
+                        text: Orchestrator::format_scope_extension_prompt(&notification.request),
                     };
                     match self.api.send_message(&reply).await {
                         Ok(()) => {
                             if let Err(error) = self
                                 .orchestrator
-                                .mark_scope_extension_notification_sent(&request.request_id)
+                                .mark_scope_extension_notification_sent(
+                                    &notification.tenant_id,
+                                    &notification.request.request_id,
+                                )
                                 .await
                             {
                                 eprintln!(
@@ -249,12 +252,45 @@ impl<A: TelegramApi> TelegramBotRunner<A> {
                         }
                         Err(error) => eprintln!(
                             "Failed to deliver scope request {} to director chat: {error}",
-                            request.request_id
+                            notification.request.request_id
                         ),
                     }
                 }
             }
             Err(error) => eprintln!("Could not load pending scope request notifications: {error}"),
+        }
+
+        match self.orchestrator.pending_push_request_notifications().await {
+            Ok(requests) => {
+                for request in requests {
+                    let reply = OutboundReply {
+                        chat_id: request.chat_id,
+                        reply_to_message_id: None,
+                        text: Orchestrator::format_push_request_prompt(&request.request),
+                    };
+                    match self.api.send_message(&reply).await {
+                        Ok(()) => {
+                            if let Err(error) = self
+                                .orchestrator
+                                .mark_push_request_notification_sent(
+                                    &request.tenant_id,
+                                    &request.request.request_id,
+                                )
+                                .await
+                            {
+                                eprintln!(
+                                    "Could not mark push request notification as sent: {error}"
+                                );
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "Failed to deliver push request {} to director chat: {error}",
+                            request.request.request_id
+                        ),
+                    }
+                }
+            }
+            Err(error) => eprintln!("Could not load pending push request notifications: {error}"),
         }
 
         Ok(count)
@@ -433,6 +469,7 @@ mod tests {
     fn test_config() -> BotConfig {
         BotConfig {
             schema_version: 1,
+            tenants: Vec::new(),
             allowed_chat_ids: vec![-1001],
             community_chat_ids: vec![],
             director_chat_id: -1001,

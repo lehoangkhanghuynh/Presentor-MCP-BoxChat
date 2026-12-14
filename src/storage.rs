@@ -14,20 +14,36 @@ use tokio_rusqlite::{
 
 use crate::context::{TaskContext, TaskStatus};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 6;
 const SCHEMA_V2_VERSION: i64 = 2;
 const SCHEMA_V3_VERSION: i64 = 3;
+const SCHEMA_V4_VERSION: i64 = 4;
+const SCHEMA_V5_VERSION: i64 = 5;
 
 /// Tenant that owns all rows created before multi-tenant support (schema v3).
 pub const DEFAULT_TENANT_ID: &str = "default";
 const MAX_TENANT_ID_LENGTH: usize = 64;
 const MAX_DATABASE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TASKS: i64 = 500;
+const MAX_PROJECTS_PER_TENANT: i64 = 100;
 const MAX_PROGRESS_REPORTS: i64 = 500;
 const MAX_SCOPE_REQUESTS: i64 = 500;
+const MAX_PUSH_REQUESTS: i64 = 500;
 const MAX_AUDIT_EVENTS: i64 = 1_000;
 const CLOSED_TASK_RETENTION_SECONDS: u64 = 90 * 24 * 60 * 60;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+type PersistedTaskContext = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
 
 const SCHEMA_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks (
@@ -228,9 +244,21 @@ impl TaskStore {
                 .await
                 .map_err(StoreError::Database)?;
         }
-        if schema_version < SCHEMA_VERSION {
+        if schema_version < SCHEMA_V4_VERSION {
             connection
                 .call(migrate_v3_to_v4)
+                .await
+                .map_err(StoreError::Database)?;
+        }
+        if schema_version < SCHEMA_V5_VERSION {
+            connection
+                .call(migrate_v4_to_v5)
+                .await
+                .map_err(StoreError::Database)?;
+        }
+        if schema_version < SCHEMA_VERSION {
+            connection
+                .call(migrate_v5_to_v6)
                 .await
                 .map_err(StoreError::Database)?;
         }
@@ -261,9 +289,207 @@ impl TaskStore {
         self.database_path.as_deref().map(PathBuf::as_path)
     }
 
+    pub async fn create_project(&self, input: NewProject, now_unix: u64) -> Result<(), StoreError> {
+        let tenant_id = self.tenant_id.to_string();
+        let created_at_unix = to_sqlite_timestamp(now_unix)?;
+        self
+            .connection
+            .call(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let exists: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE tenant_id = ?1 AND project_id = ?2)",
+                    params![tenant_id, input.project_id],
+                    |row| row.get(0),
+                )?;
+                if exists {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::DuplicateProjectId));
+                }
+                let count: i64 = transaction.query_row(
+                    "SELECT COUNT(*) FROM projects WHERE tenant_id = ?1",
+                    [&tenant_id],
+                    |row| row.get(0),
+                )?;
+                if count >= MAX_PROJECTS_PER_TENANT {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::ProjectCapacityReached));
+                }
+                transaction.execute(
+                    r#"
+                    INSERT INTO projects (
+                        project_id, tenant_id, repository_id, name, goal,
+                        created_by_user_id, requested_chat_id, created_at_unix
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "#,
+                    params![
+                        input.project_id,
+                        tenant_id,
+                        input.repository_id,
+                        input.name,
+                        input.goal,
+                        input.created_by_user_id,
+                        input.requested_chat_id,
+                        created_at_unix
+                    ],
+                )?;
+                insert_audit_event(
+                    &transaction,
+                    &tenant_id,
+                    &NewAuditEvent {
+                        correlation_id: input.correlation_id,
+                        task_id: None,
+                        agent_id: None,
+                        actor_user_id: Some(input.created_by_user_id),
+                        actor_role: Some(input.actor_role),
+                        chat_id: Some(input.requested_chat_id),
+                        event_type: "project.created".to_owned(),
+                        resource_id: Some(input.project_id),
+                        outcome: "succeeded".to_owned(),
+                        detail: Some(format!("Created project: {}", input.name)),
+                        created_at_unix: now_unix,
+                    },
+                )?;
+                transaction.commit()?;
+                Ok(Ok(()))
+            })
+            .await
+            .map_err(StoreError::Database)?
+    }
+
+    pub async fn project_snapshot(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<ProjectSnapshot>, StoreError> {
+        let project_id = project_id.to_owned();
+        let tenant_id = self.tenant_id.to_string();
+        self.connection
+            .call(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+                let project = transaction
+                    .query_row(
+                        r#"
+                        SELECT project_id, repository_id, name, goal,
+                               created_by_user_id, requested_chat_id, created_at_unix
+                        FROM projects
+                        WHERE tenant_id = ?1 AND project_id = ?2
+                        "#,
+                        params![tenant_id, project_id],
+                        |row| {
+                            Ok(StoredProject {
+                                project_id: row.get(0)?,
+                                repository_id: row.get(1)?,
+                                name: row.get(2)?,
+                                goal: row.get(3)?,
+                                created_by_user_id: row.get(4)?,
+                                requested_chat_id: row.get(5)?,
+                                created_at_unix: row.get::<_, i64>(6)?.max(0) as u64,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(project) = project else {
+                    transaction.commit()?;
+                    return Ok(None);
+                };
+                let mut statement = transaction.prepare(
+                    r#"
+                    SELECT task_id, agent_id, status, title, branch
+                    FROM tasks
+                    WHERE tenant_id = ?1 AND project_id = ?2
+                    ORDER BY created_at_unix ASC, task_id ASC
+                    "#,
+                )?;
+                let rows = statement.query_map(params![tenant_id, project.project_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?;
+                let mut work_items = Vec::new();
+                for row in rows {
+                    let (task_id, agent_id, status, title, branch) = row?;
+                    let latest_progress =
+                        query_latest_progress(&transaction, &tenant_id, &task_id, &agent_id)?;
+                    work_items.push(ProjectWorkItem {
+                        task_id,
+                        agent_id,
+                        status,
+                        title,
+                        branch,
+                        latest_progress,
+                    });
+                }
+                drop(statement);
+                transaction.commit()?;
+                Ok(Some(ProjectSnapshot {
+                    project,
+                    work_items,
+                }))
+            })
+            .await
+            .map_err(StoreError::Database)
+    }
+
     pub async fn register_task(&self, context: &TaskContext) -> Result<(), StoreError> {
         let now_unix = current_unix_time().map_err(StoreError::Io)?;
         self.register_task_at(context, now_unix).await
+    }
+
+    /// Confirms a task context belongs to an already-created task in this
+    /// tenant. MCP sessions must not create or overwrite task authority from a
+    /// context file supplied at process startup.
+    pub async fn verify_task_context(&self, context: &TaskContext) -> Result<(), StoreError> {
+        if context.tenant_id != self.tenant_id.as_ref() {
+            return Err(StoreError::TaskContextMismatch);
+        }
+        let tenant_id = self.tenant_id.to_string();
+        let task_id = context.task_id.clone();
+        let agent_id = context.agent_id.clone();
+        let title = context.title.clone();
+        let description = context.description.clone();
+        let repository_id = context.repository_id.clone();
+        let workspace_id = context.workspace_id.clone();
+        let branch = context.branch.clone();
+        let acceptance_criteria = serde_json::to_string(&context.acceptance_criteria)
+            .map_err(StoreError::Serialization)?;
+        let allowed_tools =
+            serde_json::to_string(&context.allowed_tools).map_err(StoreError::Serialization)?;
+        let expires_at_unix = context.expires_at_unix.to_string();
+        let matches = self
+            .connection
+            .call(move |connection| {
+                let stored: Option<PersistedTaskContext> = connection
+                    .query_row(
+                        "SELECT agent_id, status, title, description, repository_id, workspace_id, branch, acceptance_criteria_json, allowed_tools_json, expires_at_unix FROM tasks WHERE tenant_id = ?1 AND task_id = ?2",
+                        params![tenant_id, task_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?)),
+                    )
+                    .optional()?;
+                Ok(stored.is_some_and(|(stored_agent, status, stored_title, stored_description, stored_repo, stored_workspace, stored_branch, stored_criteria, stored_tools, stored_expiry)| {
+                    stored_agent == agent_id
+                        && is_active_agent_task_status(&status)
+                        && stored_title == title
+                        && stored_description == description
+                        && stored_repo == repository_id
+                        && stored_workspace == workspace_id
+                        && stored_branch == branch
+                        && stored_criteria == acceptance_criteria
+                        && stored_tools == allowed_tools
+                        && stored_expiry == expires_at_unix
+                }))
+            })
+            .await
+            .map_err(StoreError::Database)?;
+        if matches {
+            Ok(())
+        } else {
+            Err(StoreError::TaskContextMismatch)
+        }
     }
 
     async fn register_task_at(
@@ -295,23 +521,19 @@ impl TaskStore {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.execute(
-                    "DELETE FROM tasks WHERE closed_at_unix IS NOT NULL AND closed_at_unix <= ?1",
-                    [retention_cutoff],
+                    "DELETE FROM tasks WHERE tenant_id = ?1 AND closed_at_unix IS NOT NULL AND closed_at_unix <= ?2",
+                    params![tenant_id, retention_cutoff],
                 )?;
 
-                let existing_task: Option<(String, String)> = transaction
+                let existing_task: Option<String> = transaction
                     .query_row(
-                        "SELECT tenant_id, status FROM tasks WHERE task_id = ?1",
-                        [&task_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        "SELECT status FROM tasks WHERE task_id = ?1 AND tenant_id = ?2",
+                        params![task_id, tenant_id],
+                        |row| row.get(0),
                     )
                     .optional()?;
                 match existing_task {
-                    Some((owner, _)) if owner != tenant_id => {
-                        transaction.rollback()?;
-                        return Ok(RegisterOutcome::OwnedByAnotherTenant);
-                    }
-                    Some((_, status)) if !is_active_agent_task_status(&status) => {
+                    Some(status) if !is_active_agent_task_status(&status) => {
                         transaction.rollback()?;
                         return Ok(RegisterOutcome::Inactive);
                     }
@@ -329,7 +551,7 @@ impl TaskStore {
                     }
                 }
 
-                transaction.execute(
+                let changed = transaction.execute(
                     r#"
                     INSERT INTO tasks (
                         task_id, agent_id, status, title, description, repository_id,
@@ -375,6 +597,10 @@ impl TaskStore {
                         tenant_id
                     ],
                 )?;
+                if changed == 0 {
+                    transaction.rollback()?;
+                    return Ok(RegisterOutcome::OwnedByAnotherTenant);
+                }
                 transaction.commit()?;
                 Ok(RegisterOutcome::Registered)
             })
@@ -406,7 +632,7 @@ impl TaskStore {
                     .query_row(
                         r#"
                         SELECT task_id, agent_id, status, title, description, repository_id,
-                               workspace_id, branch, acceptance_criteria_json
+                               workspace_id, branch, acceptance_criteria_json, project_id
                         FROM tasks
                         WHERE task_id = ?1 AND agent_id = ?2 AND tenant_id = ?3
                         "#,
@@ -422,6 +648,7 @@ impl TaskStore {
                                 row.get::<_, String>(6)?,
                                 row.get::<_, String>(7)?,
                                 row.get::<_, String>(8)?,
+                                row.get::<_, Option<String>>(9)?,
                             ))
                         },
                     )
@@ -430,7 +657,8 @@ impl TaskStore {
                     transaction.commit()?;
                     return Ok(None);
                 };
-                let latest_progress = query_latest_progress(&transaction, &task.0, &task.1)?;
+                let latest_progress =
+                    query_latest_progress(&transaction, &tenant_id, &task.0, &task.1)?;
                 transaction.commit()?;
                 Ok(Some((task, latest_progress)))
             })
@@ -454,6 +682,7 @@ impl TaskStore {
                 title: task.3,
                 description: task.4,
                 repository_id: task.5,
+                project_id: task.9,
                 workspace_id: task.6,
                 branch: task.7,
                 acceptance_criteria,
@@ -488,8 +717,8 @@ impl TaskStore {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.execute(
-                    "DELETE FROM tasks WHERE closed_at_unix IS NOT NULL AND closed_at_unix <= ?1",
-                    [retention_cutoff],
+                    "DELETE FROM tasks WHERE tenant_id = ?1 AND closed_at_unix IS NOT NULL AND closed_at_unix <= ?2",
+                    params![tenant_id, retention_cutoff],
                 )?;
                 let closed_at_unix = (status == "ready_for_review").then_some(now_unix);
                 let updated = transaction.execute(
@@ -556,6 +785,302 @@ impl TaskStore {
         progress.ok_or(StoreError::TaskNotFound)
     }
 
+    pub async fn create_push_request(
+        &self,
+        request: NewPushRequest,
+        now_unix: u64,
+    ) -> Result<PushRequestRecord, StoreError> {
+        let now_sqlite = to_sqlite_timestamp(now_unix)?;
+        let expires_sqlite = to_sqlite_timestamp(request.expires_at_unix)?;
+        let tenant_id = self.tenant_id.to_string();
+        self
+            .connection
+            .call(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let task: Option<(String, String, String, String)> = transaction
+                    .query_row(
+                        "SELECT agent_id, status, repository_id, branch FROM tasks WHERE task_id = ?1 AND tenant_id = ?2",
+                        params![request.task_id, tenant_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((agent_id, status, repository_id, branch)) = task else {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::TaskNotFound));
+                };
+                if agent_id != request.agent_id
+                    || repository_id != request.repository_id
+                    || branch != request.branch
+                {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::InvalidPushRequest));
+                }
+                if status != "ready_for_review" {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::TaskNotReadyForPush));
+                }
+                let active: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM push_requests WHERE tenant_id = ?1 AND task_id = ?2 AND status IN ('pending', 'approved'))",
+                    params![tenant_id, request.task_id],
+                    |row| row.get(0),
+                )?;
+                if active {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::PushRequestAlreadyActive));
+                }
+                let count: i64 = transaction.query_row(
+                    "SELECT COUNT(*) FROM push_requests WHERE tenant_id = ?1",
+                    [&tenant_id],
+                    |row| row.get(0),
+                )?;
+                if count >= MAX_PUSH_REQUESTS {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::PushRequestCapacityReached));
+                }
+                transaction.execute(
+                    r#"
+                    INSERT INTO push_requests (
+                        request_id, tenant_id, task_id, agent_id, repository_id, branch,
+                        head_sha, base_sha, title, body, status, requested_at_unix,
+                        expires_at_unix
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12)
+                    "#,
+                    params![
+                        request.request_id,
+                        tenant_id,
+                        request.task_id,
+                        request.agent_id,
+                        request.repository_id,
+                        request.branch,
+                        request.head_sha,
+                        request.base_sha,
+                        request.title,
+                        request.body,
+                        now_sqlite,
+                        expires_sqlite
+                    ],
+                )?;
+                insert_audit_event(
+                    &transaction,
+                    &tenant_id,
+                    &NewAuditEvent {
+                        correlation_id: request.correlation_id,
+                        task_id: Some(request.task_id.clone()),
+                        agent_id: Some(request.agent_id.clone()),
+                        actor_user_id: None,
+                        actor_role: Some("agent".to_owned()),
+                        chat_id: None,
+                        event_type: "github.push_requested".to_owned(),
+                        resource_id: Some(request.request_id.clone()),
+                        outcome: "pending_approval".to_owned(),
+                        detail: Some(format!(
+                            "{}:{} commit {}",
+                            request.repository_id, request.branch, request.head_sha
+                        )),
+                        created_at_unix: now_unix,
+                    },
+                )?;
+                let record = query_push_request(&transaction, &tenant_id, &request.request_id)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                transaction.commit()?;
+                Ok(Ok(record))
+            })
+            .await
+            .map_err(StoreError::Database)?
+    }
+
+    pub async fn get_push_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<PushRequestRecord>, StoreError> {
+        let request_id = request_id.to_owned();
+        let tenant_id = self.tenant_id.to_string();
+        self.connection
+            .call(move |connection| query_push_request(connection, &tenant_id, &request_id))
+            .await
+            .map_err(StoreError::Database)
+    }
+
+    pub async fn pending_push_request_notifications(
+        &self,
+        now_unix: u64,
+    ) -> Result<Vec<PushRequestRecord>, StoreError> {
+        let now_unix = to_sqlite_timestamp(now_unix)?;
+        let tenant_id = self.tenant_id.to_string();
+        self.connection
+            .call(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT request_id FROM push_requests WHERE tenant_id = ?1 AND status = 'pending' AND expires_at_unix > ?2 AND director_notified_at_unix IS NULL ORDER BY requested_at_unix ASC LIMIT 500",
+                )?;
+                let ids = statement
+                    .query_map(params![tenant_id, now_unix], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(statement);
+                ids.into_iter()
+                    .map(|id| {
+                        query_push_request(connection, &tenant_id, &id)?
+                            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(StoreError::Database)
+    }
+
+    pub async fn mark_push_request_notification_sent(
+        &self,
+        request_id: &str,
+        now_unix: u64,
+    ) -> Result<bool, StoreError> {
+        let request_id = request_id.to_owned();
+        let tenant_id = self.tenant_id.to_string();
+        let now_unix = to_sqlite_timestamp(now_unix)?;
+        self.connection
+            .call(move |connection| {
+                let changed = connection.execute(
+                    "UPDATE push_requests SET director_notified_at_unix = ?1 WHERE request_id = ?2 AND tenant_id = ?3 AND status = 'pending' AND director_notified_at_unix IS NULL",
+                    params![now_unix, request_id, tenant_id],
+                )?;
+                Ok(changed == 1)
+            })
+            .await
+            .map_err(StoreError::Database)
+    }
+
+    pub async fn decide_push_request(
+        &self,
+        decision: PushRequestDecision,
+    ) -> Result<PushRequestRecord, StoreError> {
+        let request_id = decision.request_id.clone();
+        let correlation_id = decision.correlation_id.clone();
+        let decision_note = decision.decision_note.clone();
+        let tenant_id = self.tenant_id.to_string();
+        let now_sqlite = to_sqlite_timestamp(decision.now_unix)?;
+        self.connection
+            .call(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(request) = query_push_request(&transaction, &tenant_id, &request_id)? else {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::PushRequestNotFound));
+                };
+                if request.status == "approved"
+                    && request.decided_by_user_id == Some(decision.director_user_id)
+                    && request.decided_chat_id == Some(decision.director_chat_id)
+                    && decision.approve
+                {
+                    if request.expires_at_unix <= decision.now_unix {
+                        transaction.execute(
+                            "UPDATE push_requests SET status = 'expired' WHERE request_id = ?1 AND tenant_id = ?2 AND status = 'approved'",
+                            params![request_id, tenant_id],
+                        )?;
+                        transaction.commit()?;
+                        return Ok(Err(StoreError::PushRequestExpired));
+                    }
+                    transaction.commit()?;
+                    return Ok(Ok(request));
+                }
+                if request.status == "completed" && decision.approve {
+                    transaction.commit()?;
+                    return Ok(Ok(request));
+                }
+                if request.status != "pending" {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::PushRequestNotPending(request.status)));
+                }
+                if request.expires_at_unix <= decision.now_unix {
+                    transaction.execute(
+                        "UPDATE push_requests SET status = 'expired' WHERE request_id = ?1 AND tenant_id = ?2",
+                        params![request_id, tenant_id],
+                    )?;
+                    transaction.commit()?;
+                    return Ok(Err(StoreError::PushRequestExpired));
+                }
+                let status = if decision.approve { "approved" } else { "rejected" };
+                transaction.execute(
+                    "UPDATE push_requests SET status = ?1, decided_by_user_id = ?2, decided_chat_id = ?3, decided_at_unix = ?4, decision_note = ?5 WHERE request_id = ?6 AND tenant_id = ?7 AND status = 'pending'",
+                    params![status, decision.director_user_id, decision.director_chat_id, now_sqlite, decision_note, request_id, tenant_id],
+                )?;
+                insert_audit_event(
+                    &transaction,
+                    &tenant_id,
+                    &NewAuditEvent {
+                        correlation_id,
+                        task_id: Some(request.task_id.clone()),
+                        agent_id: Some(request.agent_id.clone()),
+                        actor_user_id: Some(decision.director_user_id),
+                        actor_role: Some("director".to_owned()),
+                        chat_id: Some(decision.director_chat_id),
+                        event_type: if decision.approve { "github.push_approved" } else { "github.push_rejected" }.to_owned(),
+                        resource_id: Some(request_id.clone()),
+                        outcome: status.to_owned(),
+                        detail: Some(format!("{}:{} commit {}", request.repository_id, request.branch, request.head_sha)),
+                        created_at_unix: decision.now_unix,
+                    },
+                )?;
+                let updated = query_push_request(&transaction, &tenant_id, &request_id)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                transaction.commit()?;
+                Ok(Ok(updated))
+            })
+            .await
+            .map_err(StoreError::Database)?
+    }
+
+    pub async fn complete_push_request(
+        &self,
+        request_id: &str,
+        pull_request_url: &str,
+        now_unix: u64,
+    ) -> Result<(), StoreError> {
+        let request_id = request_id.to_owned();
+        let pull_request_url = pull_request_url.to_owned();
+        let tenant_id = self.tenant_id.to_string();
+        self.connection
+            .call(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(request) = query_push_request(&transaction, &tenant_id, &request_id)? else {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::PushRequestNotFound));
+                };
+                if request.status == "completed" {
+                    transaction.commit()?;
+                    return Ok(Ok(()));
+                }
+                if request.status != "approved" {
+                    transaction.rollback()?;
+                    return Ok(Err(StoreError::PushRequestNotPending(request.status)));
+                }
+                transaction.execute(
+                    "UPDATE push_requests SET status = 'completed', pull_request_url = ?1 WHERE request_id = ?2 AND tenant_id = ?3 AND status = 'approved'",
+                    params![pull_request_url, request_id, tenant_id],
+                )?;
+                insert_audit_event(
+                    &transaction,
+                    &tenant_id,
+                    &NewAuditEvent {
+                        correlation_id: format!("corr-{request_id}-complete"),
+                        task_id: Some(request.task_id),
+                        agent_id: Some(request.agent_id),
+                        actor_user_id: None,
+                        actor_role: Some("github_adapter".to_owned()),
+                        chat_id: None,
+                        event_type: "github.pull_request_created".to_owned(),
+                        resource_id: Some(request_id),
+                        outcome: "succeeded".to_owned(),
+                        detail: Some(pull_request_url),
+                        created_at_unix: now_unix,
+                    },
+                )?;
+                transaction.commit()?;
+                Ok(Ok(()))
+            })
+            .await
+            .map_err(StoreError::Database)?
+    }
+
     pub async fn create_orchestrated_task(
         &self,
         input: NewOrchestratedTask,
@@ -576,6 +1101,7 @@ impl TaskStore {
         let repository_id = input.repository_id.clone();
         let workspace_id = input.workspace_id.clone();
         let branch = input.branch.clone();
+        let project_id = input.project_id.clone();
         let correlation_id = input.correlation_id.clone();
         let requested_by_user_id = input.requested_by_user_id;
         let requested_chat_id = input.requested_chat_id;
@@ -587,13 +1113,13 @@ impl TaskStore {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.execute(
-                    "DELETE FROM tasks WHERE closed_at_unix IS NOT NULL AND closed_at_unix <= ?1",
-                    [retention_cutoff],
+                    "DELETE FROM tasks WHERE tenant_id = ?1 AND closed_at_unix IS NOT NULL AND closed_at_unix <= ?2",
+                    params![tenant_id, retention_cutoff],
                 )?;
 
                 let exists: bool = transaction.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = ?1)",
-                    [&task_id],
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = ?1 AND tenant_id = ?2)",
+                    params![task_id, tenant_id],
                     |row| row.get(0),
                 )?;
                 if exists {
@@ -611,6 +1137,27 @@ impl TaskStore {
                     return Ok(Some(Err(StoreError::TaskCapacityReached)));
                 }
 
+                if let Some(project_id) = &project_id {
+                    let project_repository: Option<String> = transaction
+                        .query_row(
+                            "SELECT repository_id FROM projects WHERE tenant_id = ?1 AND project_id = ?2",
+                            params![tenant_id, project_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    match project_repository {
+                        None => {
+                            transaction.rollback()?;
+                            return Ok(Some(Err(StoreError::ProjectNotFound)));
+                        }
+                        Some(project_repository) if project_repository != repository_id => {
+                            transaction.rollback()?;
+                            return Ok(Some(Err(StoreError::ProjectRepositoryMismatch)));
+                        }
+                        Some(_) => {}
+                    }
+                }
+
                 transaction.execute(
                     r#"
                     INSERT INTO tasks (
@@ -618,8 +1165,8 @@ impl TaskStore {
                         workspace_id, branch, acceptance_criteria_json, allowed_tools_json,
                         requested_by_user_id, requested_chat_id,
                         expires_at_unix, created_at_unix, updated_at_unix, closed_at_unix,
-                        tenant_id
-                    ) VALUES (?1, ?2, 'assigned', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, ?14)
+                        tenant_id, project_id
+                    ) VALUES (?1, ?2, 'assigned', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, ?14, ?15)
                     "#,
                     params![
                         task_id,
@@ -635,7 +1182,8 @@ impl TaskStore {
                         requested_chat_id,
                         expires_at_str,
                         now_sqlite,
-                        tenant_id
+                        tenant_id,
+                        project_id
                     ],
                 )?;
 
@@ -796,6 +1344,10 @@ impl TaskStore {
                     "#,
                     params![actor_user_id, chat_id, now_sqlite, task_id, tenant_id],
                 )?;
+                transaction.execute(
+                    "UPDATE push_requests SET status = 'revoked' WHERE tenant_id = ?1 AND task_id = ?2 AND status IN ('pending', 'approved')",
+                    params![tenant_id, task_id],
+                )?;
 
                 insert_audit_event(
                     &transaction,
@@ -881,7 +1433,7 @@ impl TaskStore {
                     transaction.execute(
                         r#"
                         DELETE FROM scope_extension_requests
-                        WHERE request_id IN (
+                        WHERE tenant_id = ?1 AND request_id IN (
                             SELECT request_id FROM scope_extension_requests
                             WHERE tenant_id = ?1 AND status != 'pending'
                             ORDER BY requested_at_unix ASC
@@ -1053,8 +1605,8 @@ impl TaskStore {
                 }
                 if req.expires_at_unix <= now_unix {
                     transaction.execute(
-                        "UPDATE scope_extension_requests SET status = 'expired' WHERE request_id = ?1",
-                        [&request_id],
+                        "UPDATE scope_extension_requests SET status = 'expired' WHERE request_id = ?1 AND tenant_id = ?2",
+                        params![request_id, tenant_id],
                     )?;
                     transaction.commit()?;
                     return Ok(Err(StoreError::ScopeRequestExpired));
@@ -1298,7 +1850,7 @@ impl TaskStore {
                     r#"
                     SELECT g.granted_tools_json
                     FROM scope_grants g
-                    INNER JOIN tasks t ON t.task_id = g.task_id
+                    INNER JOIN tasks t ON t.task_id = g.task_id AND t.tenant_id = g.tenant_id
                     WHERE g.task_id = ?1
                       AND g.agent_id = ?2
                       AND g.tenant_id = ?4
@@ -1354,7 +1906,7 @@ impl TaskStore {
                     r#"
                     SELECT g.granted_tools_json, g.resource_constraints_json
                     FROM scope_grants g
-                    INNER JOIN tasks t ON t.task_id = g.task_id
+                    INNER JOIN tasks t ON t.task_id = g.task_id AND t.tenant_id = g.tenant_id
                     WHERE g.task_id = ?1
                       AND g.agent_id = ?2
                       AND g.tenant_id = ?4
@@ -1480,11 +2032,12 @@ impl TaskStore {
     #[cfg(test)]
     async fn task_exists(&self, task_id: &str) -> Result<bool, StoreError> {
         let task_id = task_id.to_owned();
+        let tenant_id = self.tenant_id.to_string();
         self.connection
             .call(move |connection| {
                 connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = ?1)",
-                    [task_id],
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE tenant_id = ?1 AND task_id = ?2)",
+                    params![tenant_id, task_id],
                     |row| row.get(0),
                 )
             })
@@ -1496,11 +2049,12 @@ impl TaskStore {
     async fn prune_closed_tasks_at(&self, now_unix: u64) -> Result<(), StoreError> {
         let cutoff =
             to_sqlite_timestamp(now_unix)?.saturating_sub(CLOSED_TASK_RETENTION_SECONDS as i64);
+        let tenant_id = self.tenant_id.to_string();
         self.connection
             .call(move |connection| {
                 connection.execute(
-                    "DELETE FROM tasks WHERE closed_at_unix IS NOT NULL AND closed_at_unix <= ?1",
-                    [cutoff],
+                    "DELETE FROM tasks WHERE tenant_id = ?1 AND closed_at_unix IS NOT NULL AND closed_at_unix <= ?2",
+                    params![tenant_id, cutoff],
                 )?;
                 Ok(())
             })
@@ -1528,6 +2082,7 @@ pub struct StoredTask {
     pub title: String,
     pub description: String,
     pub repository_id: String,
+    pub project_id: Option<String>,
     pub workspace_id: String,
     pub branch: String,
     pub acceptance_criteria: Vec<String>,
@@ -1537,6 +2092,91 @@ pub struct StoredTask {
 pub struct TaskSnapshot {
     pub task: StoredTask,
     pub latest_progress: Option<StoredProgress>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewProject {
+    pub project_id: String,
+    pub repository_id: String,
+    pub name: String,
+    pub goal: String,
+    pub created_by_user_id: i64,
+    pub actor_role: String,
+    pub requested_chat_id: i64,
+    pub correlation_id: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct StoredProject {
+    pub project_id: String,
+    pub repository_id: String,
+    pub name: String,
+    pub goal: String,
+    pub created_by_user_id: i64,
+    pub requested_chat_id: i64,
+    pub created_at_unix: u64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ProjectWorkItem {
+    pub task_id: String,
+    pub agent_id: String,
+    pub status: String,
+    pub title: String,
+    pub branch: String,
+    pub latest_progress: Option<StoredProgress>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ProjectSnapshot {
+    pub project: StoredProject,
+    pub work_items: Vec<ProjectWorkItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewPushRequest {
+    pub request_id: String,
+    pub task_id: String,
+    pub agent_id: String,
+    pub repository_id: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub title: String,
+    pub body: String,
+    pub expires_at_unix: u64,
+    pub correlation_id: String,
+}
+
+pub struct PushRequestDecision {
+    pub request_id: String,
+    pub approve: bool,
+    pub director_user_id: i64,
+    pub director_chat_id: i64,
+    pub decision_note: Option<String>,
+    pub correlation_id: String,
+    pub now_unix: u64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PushRequestRecord {
+    pub request_id: String,
+    pub task_id: String,
+    pub agent_id: String,
+    pub repository_id: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub title: String,
+    pub body: String,
+    pub status: String,
+    pub requested_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub decided_by_user_id: Option<i64>,
+    pub decided_chat_id: Option<i64>,
+    pub decided_at_unix: Option<u64>,
+    pub decision_note: Option<String>,
+    pub pull_request_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1556,6 +2196,7 @@ pub struct NewOrchestratedTask {
     pub title: String,
     pub description: String,
     pub repository_id: String,
+    pub project_id: Option<String>,
     pub workspace_id: String,
     pub branch: String,
     pub acceptance_criteria: Vec<String>,
@@ -1689,8 +2330,13 @@ pub enum StoreError {
     Database(DatabaseError),
     Serialization(serde_json::Error),
     TaskCapacityReached,
+    ProjectCapacityReached,
+    DuplicateProjectId,
+    ProjectNotFound,
+    ProjectRepositoryMismatch,
     DuplicateTaskId,
     TaskNotFound,
+    TaskContextMismatch,
     TaskNotActive,
     InvalidProgressStatus,
     InvalidTaskStatus,
@@ -1701,6 +2347,13 @@ pub enum StoreError {
     ScopeRequestExpired,
     InvalidScopeGrant(&'static str),
     ScopeRequestCapacityReached,
+    PushRequestNotFound,
+    PushRequestNotPending(String),
+    PushRequestExpired,
+    PushRequestCapacityReached,
+    PushRequestAlreadyActive,
+    TaskNotReadyForPush,
+    InvalidPushRequest,
     InvalidTenantId,
 }
 
@@ -1718,8 +2371,19 @@ impl std::fmt::Display for StoreError {
             Self::TaskCapacityReached => {
                 formatter.write_str("task storage reached its 500-task limit")
             }
+            Self::ProjectCapacityReached => {
+                formatter.write_str("project storage reached its 100-project tenant limit")
+            }
+            Self::DuplicateProjectId => formatter.write_str("project ID already exists"),
+            Self::ProjectNotFound => formatter.write_str("project was not found for this tenant"),
+            Self::ProjectRepositoryMismatch => {
+                formatter.write_str("task repository does not match its project repository")
+            }
             Self::DuplicateTaskId => formatter.write_str("task ID already exists"),
             Self::TaskNotFound => formatter.write_str("task is not registered for this agent"),
+            Self::TaskContextMismatch => {
+                formatter.write_str("task context does not match an active task in this tenant")
+            }
             Self::TaskNotActive => formatter.write_str("task is no longer active"),
             Self::InvalidProgressStatus => formatter.write_str("invalid progress status"),
             Self::InvalidTaskStatus => formatter.write_str("invalid persisted task status"),
@@ -1737,6 +2401,23 @@ impl std::fmt::Display for StoreError {
             Self::InvalidScopeGrant(message) => formatter.write_str(message),
             Self::ScopeRequestCapacityReached => {
                 formatter.write_str("scope extension storage reached its 500-request limit")
+            }
+            Self::PushRequestNotFound => formatter.write_str("push request not found"),
+            Self::PushRequestNotPending(status) => {
+                write!(formatter, "push request is already {status}")
+            }
+            Self::PushRequestExpired => formatter.write_str("push request has expired"),
+            Self::PushRequestCapacityReached => {
+                formatter.write_str("push request storage reached its 500-request limit")
+            }
+            Self::PushRequestAlreadyActive => {
+                formatter.write_str("task already has a pending or approved push request")
+            }
+            Self::TaskNotReadyForPush => {
+                formatter.write_str("task must be ready_for_review before requesting a push")
+            }
+            Self::InvalidPushRequest => {
+                formatter.write_str("push request does not match the bound task")
             }
             Self::InvalidTenantId => formatter.write_str(
                 "tenant ID must be 1..=64 characters of letters, digits, '-', '_' or '.'",
@@ -1903,7 +2584,77 @@ fn migrate_v2_to_v3(connection: &mut rusqlite::Connection) -> rusqlite::Result<(
 
 fn migrate_v3_to_v4(connection: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     let result = connection.execute_batch(&format!(
-        "BEGIN IMMEDIATE; ALTER TABLE scope_extension_requests ADD COLUMN director_notified_at_unix INTEGER; PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; ALTER TABLE scope_extension_requests ADD COLUMN director_notified_at_unix INTEGER; PRAGMA user_version = {SCHEMA_V4_VERSION}; COMMIT;"
+    ));
+    if result.is_err() {
+        let _ = connection.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+fn migrate_v4_to_v5(connection: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    let result = connection.execute_batch(&format!(
+        r#"
+        BEGIN IMMEDIATE;
+        CREATE TABLE projects (
+            project_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            repository_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            goal TEXT NOT NULL,
+            created_by_user_id INTEGER NOT NULL,
+            requested_chat_id INTEGER NOT NULL,
+            created_at_unix INTEGER NOT NULL CHECK (created_at_unix >= 0),
+            PRIMARY KEY (tenant_id, project_id)
+        );
+        CREATE INDEX idx_projects_tenant_created
+            ON projects(tenant_id, created_at_unix DESC);
+        ALTER TABLE tasks ADD COLUMN project_id TEXT;
+        CREATE INDEX idx_tasks_tenant_project
+            ON tasks(tenant_id, project_id, created_at_unix DESC);
+        PRAGMA user_version = {SCHEMA_V5_VERSION};
+        COMMIT;
+        "#
+    ));
+    if result.is_err() {
+        let _ = connection.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+fn migrate_v5_to_v6(connection: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    let result = connection.execute_batch(&format!(
+        r#"
+        BEGIN IMMEDIATE;
+        CREATE TABLE push_requests (
+            request_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            repository_id TEXT NOT NULL,
+            branch TEXT NOT NULL,
+            head_sha TEXT NOT NULL,
+            base_sha TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'revoked', 'completed')),
+            requested_at_unix INTEGER NOT NULL CHECK (requested_at_unix >= 0),
+            expires_at_unix INTEGER NOT NULL CHECK (expires_at_unix >= 0),
+            decided_by_user_id INTEGER,
+            decided_chat_id INTEGER,
+            decided_at_unix INTEGER,
+            decision_note TEXT,
+            director_notified_at_unix INTEGER,
+            pull_request_url TEXT,
+            PRIMARY KEY (tenant_id, request_id)
+        );
+        CREATE INDEX idx_push_requests_tenant_status
+            ON push_requests(tenant_id, status, requested_at_unix DESC);
+        CREATE INDEX idx_push_requests_tenant_task
+            ON push_requests(tenant_id, task_id, requested_at_unix DESC);
+        PRAGMA user_version = {SCHEMA_VERSION};
+        COMMIT;
+        "#
     ));
     if result.is_err() {
         let _ = connection.execute_batch("ROLLBACK");
@@ -1943,7 +2694,7 @@ fn query_orchestrator_task(
             SELECT task_id, agent_id, status, title, description, repository_id,
                    workspace_id, branch, acceptance_criteria_json, allowed_tools_json,
                    requested_by_user_id, requested_chat_id, expires_at_unix,
-                   created_at_unix, updated_at_unix
+                   created_at_unix, updated_at_unix, project_id
             FROM tasks
             WHERE task_id = ?1 AND tenant_id = ?2
             "#,
@@ -1965,6 +2716,7 @@ fn query_orchestrator_task(
                     row.get::<_, String>(12)?,
                     row.get::<_, i64>(13)?,
                     row.get::<_, i64>(14)?,
+                    row.get::<_, Option<String>>(15)?,
                 ))
             },
         )
@@ -1980,24 +2732,25 @@ fn query_orchestrator_task(
         rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(err))
     })?;
     let expires_at_unix = row.12.parse::<u64>().unwrap_or(0);
-    let latest_progress = query_latest_progress(connection, &row.0, &row.1)?;
+    let latest_progress = query_latest_progress(connection, tenant_id, &row.0, &row.1)?;
     let now_sqlite = i64::try_from(current_unix_time().unwrap_or(0)).unwrap_or(i64::MAX);
     let active_grants_count: i64 = connection.query_row(
         r#"
         SELECT COUNT(*)
         FROM scope_grants
-        WHERE task_id = ?1 AND revoked_at_unix IS NULL AND expires_at_unix > ?2
+        WHERE tenant_id = ?3 AND task_id = ?1
+          AND revoked_at_unix IS NULL AND expires_at_unix > ?2
         "#,
-        params![row.0, now_sqlite],
+        params![row.0, now_sqlite, tenant_id],
         |count_row| count_row.get(0),
     )?;
     let pending_requests_count: i64 = connection.query_row(
         r#"
         SELECT COUNT(*)
         FROM scope_extension_requests
-        WHERE task_id = ?1 AND status = 'pending'
+        WHERE tenant_id = ?2 AND task_id = ?1 AND status = 'pending'
         "#,
-        [&row.0],
+        params![row.0, tenant_id],
         |count_row| count_row.get(0),
     )?;
 
@@ -2009,6 +2762,7 @@ fn query_orchestrator_task(
             title: row.3,
             description: row.4,
             repository_id: row.5,
+            project_id: row.15,
             workspace_id: row.6,
             branch: row.7,
             acceptance_criteria,
@@ -2023,6 +2777,49 @@ fn query_orchestrator_task(
         active_grants_count: active_grants_count.max(0) as usize,
         pending_requests_count: pending_requests_count.max(0) as usize,
     }))
+}
+
+fn query_push_request(
+    connection: &rusqlite::Connection,
+    tenant_id: &str,
+    request_id: &str,
+) -> rusqlite::Result<Option<PushRequestRecord>> {
+    connection
+        .query_row(
+            r#"
+            SELECT request_id, task_id, agent_id, repository_id, branch, head_sha,
+                   base_sha, title, body, status, requested_at_unix, expires_at_unix,
+                   decided_by_user_id, decided_chat_id, decided_at_unix, decision_note,
+                   pull_request_url
+            FROM push_requests
+            WHERE tenant_id = ?1 AND request_id = ?2
+            "#,
+            params![tenant_id, request_id],
+            |row| {
+                Ok(PushRequestRecord {
+                    request_id: row.get(0)?,
+                    task_id: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    repository_id: row.get(3)?,
+                    branch: row.get(4)?,
+                    head_sha: row.get(5)?,
+                    base_sha: row.get(6)?,
+                    title: row.get(7)?,
+                    body: row.get(8)?,
+                    status: row.get(9)?,
+                    requested_at_unix: row.get::<_, i64>(10)?.max(0) as u64,
+                    expires_at_unix: row.get::<_, i64>(11)?.max(0) as u64,
+                    decided_by_user_id: row.get(12)?,
+                    decided_chat_id: row.get(13)?,
+                    decided_at_unix: row
+                        .get::<_, Option<i64>>(14)?
+                        .map(|value| value.max(0) as u64),
+                    decision_note: row.get(15)?,
+                    pull_request_url: row.get(16)?,
+                })
+            },
+        )
+        .optional()
 }
 
 fn query_scope_request(
@@ -2132,6 +2929,7 @@ fn to_sqlite_timestamp_rusqlite(timestamp: u64) -> rusqlite::Result<i64> {
 
 fn query_latest_progress(
     connection: &rusqlite::Connection,
+    tenant_id: &str,
     task_id: &str,
     agent_id: &str,
 ) -> rusqlite::Result<Option<StoredProgress>> {
@@ -2140,11 +2938,11 @@ fn query_latest_progress(
             r#"
             SELECT task_id, agent_id, status, message, blocker, reported_at_unix
             FROM progress_reports
-            WHERE task_id = ?1 AND agent_id = ?2
+            WHERE tenant_id = ?1 AND task_id = ?2 AND agent_id = ?3
             ORDER BY reported_at_unix DESC, id DESC
             LIMIT 1
             "#,
-            params![task_id, agent_id],
+            params![tenant_id, task_id, agent_id],
             |row| {
                 let status: String = row.get(2)?;
                 if !matches!(status.as_str(), "running" | "blocked" | "ready_for_review") {
@@ -2200,6 +2998,7 @@ mod tests {
     fn task_context(task_id: &str, status: TaskStatus) -> TaskContext {
         TaskContext {
             schema_version: 1,
+            tenant_id: "default".to_owned(),
             task_id: task_id.to_owned(),
             agent_id: format!("agent-{task_id}"),
             status,
@@ -2399,12 +3198,15 @@ mod tests {
                 .expect("record progress");
         }
 
+        let tenant_id = store.tenant_id().to_owned();
         let report_count = store
             .connection
-            .call(|connection| {
-                connection.query_row("SELECT COUNT(*) FROM progress_reports", [], |row| {
-                    row.get::<_, i64>(0)
-                })
+            .call(move |connection| {
+                connection.query_row(
+                    "SELECT COUNT(*) FROM progress_reports WHERE tenant_id = ?1",
+                    [tenant_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )
             })
             .await
             .expect("count progress reports");
@@ -2489,6 +3291,7 @@ mod tests {
                     title: "Fix auth".to_owned(),
                     description: "Fix token expiry".to_owned(),
                     repository_id: "company/app".to_owned(),
+                    project_id: None,
                     workspace_id: "ws-task-1".to_owned(),
                     branch: "agent/task-1".to_owned(),
                     acceptance_criteria: vec![],
@@ -2533,7 +3336,7 @@ mod tests {
             .approve_scope_extension(
                 "req-1",
                 "grant-bad",
-                Some(vec!["repositories.create_pull_request".to_owned()]),
+                Some(vec!["checks.get_result".to_owned()]),
                 999,
                 -1001,
                 3_600,
@@ -2599,6 +3402,7 @@ mod tests {
             title: "Tenant task".to_owned(),
             description: "Task used by tenant isolation tests.".to_owned(),
             repository_id: "repo-1".to_owned(),
+            project_id: None,
             workspace_id: format!("ws-{task_id}"),
             branch: format!("agent/{task_id}"),
             acceptance_criteria: vec!["Stays inside its tenant.".to_owned()],

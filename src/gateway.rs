@@ -18,8 +18,22 @@ pub struct IncomingTelegramMessage {
 pub enum BotCommand {
     Help,
     CreateTask {
+        project_id: Option<String>,
         repository_id: Option<String>,
         description: String,
+    },
+    CreateProject {
+        repository_id: Option<String>,
+        name: String,
+        goal: String,
+    },
+    ProjectStatus {
+        project_id: String,
+    },
+    PushDecision {
+        request_id: String,
+        approve: bool,
+        reason: Option<String>,
     },
     Status {
         task_id: Option<String>,
@@ -45,6 +59,7 @@ pub enum BotCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizedCommand {
+    pub tenant_id: String,
     pub chat_id: i64,
     pub message_id: i64,
     pub actor_user_id: i64,
@@ -105,6 +120,7 @@ impl BotGateway {
         match &command {
             BotCommand::Help
             | BotCommand::Status { .. }
+            | BotCommand::ProjectStatus { .. }
             | BotCommand::Report { .. }
             | BotCommand::Ask { .. } => {
                 if !config.can_read_tasks(message.chat_id, message.sender_user_id) {
@@ -114,7 +130,9 @@ impl BotGateway {
                     });
                 }
             }
-            BotCommand::CreateTask { .. } | BotCommand::Cancel { .. } => {
+            BotCommand::CreateTask { .. }
+            | BotCommand::CreateProject { .. }
+            | BotCommand::Cancel { .. } => {
                 if !config.can_create_or_cancel_task(message.chat_id, message.sender_user_id) {
                     return Err(GatewayError::InsufficientRole {
                         required_role: "requester",
@@ -130,9 +148,21 @@ impl BotGateway {
                     });
                 }
             }
+            BotCommand::PushDecision { .. } => {
+                if !config.is_director(message.chat_id, message.sender_user_id) {
+                    return Err(GatewayError::InsufficientRole {
+                        required_role: "director (in configured director group)",
+                        command: command.name(),
+                    });
+                }
+            }
         }
 
         Ok(AuthorizedCommand {
+            tenant_id: config
+                .tenant_id_for_chat(message.chat_id)
+                .ok_or(GatewayError::UnauthorizedChat)?
+                .to_owned(),
             chat_id: message.chat_id,
             message_id: message.message_id,
             actor_user_id: message.sender_user_id,
@@ -147,6 +177,8 @@ impl BotCommand {
         match self {
             Self::Help => "/help",
             Self::CreateTask { .. } => "/task",
+            Self::CreateProject { .. } | Self::ProjectStatus { .. } => "/project",
+            Self::PushDecision { .. } => "/push",
             Self::Status { .. } => "/status",
             Self::Report { .. } => "/report",
             Self::Ask { .. } => "/ask",
@@ -175,6 +207,8 @@ pub fn parse_command(raw_text: &str) -> Result<BotCommand, GatewayError> {
     match command_name.as_str() {
         "/help" | "/start" => Ok(BotCommand::Help),
         "/task" => parse_task_command(rest),
+        "/project" => parse_project_command(rest),
+        "/push" => parse_push_command(rest),
         "/status" => Ok(BotCommand::Status {
             task_id: parse_optional_id(rest, "usage: /status [task-id]")?,
         }),
@@ -194,21 +228,34 @@ pub fn parse_command(raw_text: &str) -> Result<BotCommand, GatewayError> {
 fn parse_task_command(rest: &str) -> Result<BotCommand, GatewayError> {
     if rest.is_empty() {
         return Err(GatewayError::InvalidCommand(
-            "usage: /task [repo=<repository_id>] <description>",
+            "usage: /task [project=<project-id>] [repo=<repository_id>] <description>",
         ));
     }
 
-    let (repository_id, description) = if let Some(after_prefix) = rest.strip_prefix("repo=") {
-        let Some((repo, desc)) = after_prefix.split_once(char::is_whitespace) else {
-            return Err(GatewayError::InvalidCommand(
-                "usage: /task repo=<repository_id> <description>",
-            ));
-        };
-        validate_id_token(repo, "repository_id must be 1..=128 non-whitespace chars")?;
-        (Some(repo.to_owned()), desc.trim())
-    } else {
-        (None, rest)
-    };
+    let mut project_id = None;
+    let mut repository_id = None;
+    let mut remaining = rest;
+    while let Some((token, tail)) = remaining.split_once(char::is_whitespace) {
+        if let Some(id) = token.strip_prefix("project=") {
+            validate_id_token(id, "project_id must be 1..=128 non-whitespace chars")?;
+            project_id = Some(id.to_owned());
+            remaining = tail.trim_start();
+        } else if let Some(id) = token.strip_prefix("repo=") {
+            validate_id_token(id, "repository_id must be 1..=128 non-whitespace chars")?;
+            repository_id = Some(id.to_owned());
+            remaining = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    if !remaining.contains(char::is_whitespace)
+        && (remaining.starts_with("project=") || remaining.starts_with("repo="))
+    {
+        return Err(GatewayError::InvalidCommand(
+            "task description must not be empty",
+        ));
+    }
+    let description = remaining.trim();
 
     if description.is_empty() {
         return Err(GatewayError::InvalidCommand(
@@ -222,8 +269,105 @@ fn parse_task_command(rest: &str) -> Result<BotCommand, GatewayError> {
     }
 
     Ok(BotCommand::CreateTask {
+        project_id,
         repository_id,
         description: description.to_owned(),
+    })
+}
+
+fn parse_project_command(rest: &str) -> Result<BotCommand, GatewayError> {
+    let Some((action, args)) = rest.split_once(char::is_whitespace) else {
+        return Err(GatewayError::InvalidCommand(
+            "usage: /project create [repo=<repository_id>] <name> | <goal> OR /project status <project-id>",
+        ));
+    };
+    let args = args.trim();
+    match action.to_ascii_lowercase().as_str() {
+        "status" => Ok(BotCommand::ProjectStatus {
+            project_id: parse_required_id(args, "usage: /project status <project-id>")?,
+        }),
+        "create" => {
+            let Some((header, goal)) = args.split_once('|') else {
+                return Err(GatewayError::InvalidCommand(
+                    "usage: /project create [repo=<repository_id>] <name> | <goal>",
+                ));
+            };
+            let header = header.trim();
+            let (repository_id, name) = if let Some(after_repo) = header.strip_prefix("repo=") {
+                let Some((repo, name)) = after_repo.split_once(char::is_whitespace) else {
+                    return Err(GatewayError::InvalidCommand(
+                        "project name is required after repo=<repository_id>",
+                    ));
+                };
+                validate_id_token(repo, "repository_id must be 1..=128 non-whitespace chars")?;
+                (Some(repo.to_owned()), name.trim())
+            } else {
+                (None, header)
+            };
+            let goal = goal.trim();
+            if name.is_empty() || name.chars().count() > 120 {
+                return Err(GatewayError::InvalidCommand(
+                    "project name must be 1..=120 characters",
+                ));
+            }
+            if goal.is_empty() || goal.chars().count() > MAX_DESCRIPTION_LENGTH {
+                return Err(GatewayError::InvalidCommand(
+                    "project goal must be 1..=5,000 characters",
+                ));
+            }
+            Ok(BotCommand::CreateProject {
+                repository_id,
+                name: name.to_owned(),
+                goal: goal.to_owned(),
+            })
+        }
+        _ => Err(GatewayError::InvalidCommand(
+            "project action must be create or status",
+        )),
+    }
+}
+
+fn parse_push_command(rest: &str) -> Result<BotCommand, GatewayError> {
+    let Some((action, args)) = rest.split_once(char::is_whitespace) else {
+        return Err(GatewayError::InvalidCommand(
+            "usage: /push approve <request-id> OR /push reject <request-id> [reason]",
+        ));
+    };
+    let args = args.trim();
+    let approve = match action.to_ascii_lowercase().as_str() {
+        "approve" => true,
+        "reject" => false,
+        _ => {
+            return Err(GatewayError::InvalidCommand(
+                "push action must be approve or reject",
+            ));
+        }
+    };
+    let (request_id, reason) = if approve {
+        let request_id = parse_required_id(args, "usage: /push approve <request-id>")?;
+        (request_id, None)
+    } else {
+        let (request_id, reason) = match args.split_once(char::is_whitespace) {
+            Some((request_id, reason)) => (request_id, Some(reason.trim())),
+            None => (args, None),
+        };
+        validate_id_token(request_id, "usage: /push reject <request-id> [reason]")?;
+        let reason = match reason {
+            Some(reason) if reason.chars().count() > MAX_REASON_LENGTH => {
+                return Err(GatewayError::InvalidCommand(
+                    "rejection reason exceeds 1,000 characters",
+                ));
+            }
+            Some("") => None,
+            Some(reason) => Some(reason.to_owned()),
+            None => None,
+        };
+        (request_id.to_owned(), reason)
+    };
+    Ok(BotCommand::PushDecision {
+        request_id,
+        approve,
+        reason,
     })
 }
 
@@ -369,6 +513,7 @@ mod tests {
     fn test_config() -> BotConfig {
         BotConfig {
             schema_version: 1,
+            tenants: Vec::new(),
             allowed_chat_ids: vec![-1001, -1002],
             community_chat_ids: vec![-1003],
             director_chat_id: -1001,
@@ -463,6 +608,7 @@ mod tests {
         assert_eq!(
             created.command,
             BotCommand::CreateTask {
+                project_id: None,
                 repository_id: Some("company/docs".to_owned()),
                 description: "Update README".to_owned(),
             }

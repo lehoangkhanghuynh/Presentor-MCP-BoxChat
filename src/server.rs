@@ -8,6 +8,7 @@ use std::{
     },
     time::SystemTime,
 };
+use tokio::process::Command;
 
 use rmcp::{
     ServerHandler, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_handler,
@@ -27,13 +28,13 @@ const MAX_BLOCKER_LENGTH: usize = 1_000;
 const SCOPE_REQUEST_TOOL: &str = "permissions.request_scope_extension";
 const MAX_SCOPE_REASON_LENGTH: usize = 1_000;
 const REPOSITORY_READ_TOOL: &str = "repositories.read_file";
+const PUSH_REQUEST_TOOL: &str = "repositories.request_push";
 const MAX_REPOSITORY_FILE_BYTES: usize = 64 * 1024;
 const SUPPORTED_SCOPE_TOOLS: &[&str] = &[
     "tasks.get",
     "tasks.report_progress",
     "repositories.read_file",
     "repositories.list_changes",
-    "repositories.create_pull_request",
     "checks.run",
     "checks.get_result",
 ];
@@ -49,7 +50,8 @@ pub struct TaskServer {
 impl TaskServer {
     pub async fn new(context: ValidatedTaskContext, store: TaskStore) -> Result<Self, StoreError> {
         let context = context.into_inner();
-        store.register_task(&context).await?;
+        let store = store.for_tenant(&context.tenant_id)?;
+        store.verify_task_context(&context).await?;
         Ok(Self {
             context: Arc::new(context),
             store,
@@ -316,6 +318,140 @@ impl TaskServer {
             }
         }
     }
+
+    #[tool(
+        name = "repositories.request_push",
+        description = "Request director approval to push the clean, committed task branch and open a draft pull request. This tool never pushes code itself."
+    )]
+    async fn request_push(
+        &self,
+        Parameters(input): Parameters<PushRequestInput>,
+    ) -> CallToolResult {
+        let snapshot = match self.authorize_tool(PUSH_REQUEST_TOOL).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error,
+        };
+        if snapshot.task.status != "ready_for_review" {
+            return tool_error(
+                "TASK_NOT_READY",
+                "Report ready_for_review before requesting a push.",
+            );
+        }
+        if let Err(message) = input.validate() {
+            return tool_error("INVALID_ARGUMENT", message);
+        }
+        let Some(workspace_root) = self.context.workspace_root.as_deref() else {
+            return tool_error("WORKSPACE_UNAVAILABLE", "No task worktree is configured.");
+        };
+        let workspace_root = match std::fs::canonicalize(workspace_root) {
+            Ok(path) if path.is_dir() => path,
+            _ => return tool_error("WORKSPACE_UNAVAILABLE", "The task worktree is unavailable."),
+        };
+        let branch = match git_workspace_value(&workspace_root, &["branch", "--show-current"]).await
+        {
+            Ok(value) => value,
+            Err(_) => {
+                return tool_error("WORKSPACE_UNAVAILABLE", "Could not verify the task branch.");
+            }
+        };
+        if branch != self.context.branch {
+            return tool_error(
+                "BRANCH_MISMATCH",
+                "The worktree is not on the task's assigned branch.",
+            );
+        }
+        let status = match git_workspace_value(
+            &workspace_root,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(_) => {
+                return tool_error(
+                    "WORKSPACE_UNAVAILABLE",
+                    "Could not inspect the task worktree.",
+                );
+            }
+        };
+        if !status.is_empty() {
+            return tool_error(
+                "WORKTREE_NOT_CLEAN",
+                "Commit all intended changes and remove or ignore unintended files before requesting a push.",
+            );
+        }
+        let head_sha = match git_workspace_value(&workspace_root, &["rev-parse", "HEAD"]).await {
+            Ok(value) => value,
+            Err(_) => {
+                return tool_error("COMMIT_UNAVAILABLE", "Could not identify the task commit.");
+            }
+        };
+        let base_sha = match git_workspace_value(&workspace_root, &["rev-parse", "HEAD^"]).await {
+            Ok(value) => value,
+            Err(_) => {
+                return tool_error(
+                    "COMMIT_UNAVAILABLE",
+                    "The task branch must contain a commit based on its starting revision.",
+                );
+            }
+        };
+        if !valid_git_sha(&head_sha) || !valid_git_sha(&base_sha) {
+            return tool_error("COMMIT_UNAVAILABLE", "Git returned an invalid commit ID.");
+        }
+        let changed_files =
+            match git_workspace_value(&workspace_root, &["diff", "--name-only", "HEAD^", "HEAD"])
+                .await
+            {
+                Ok(value) => value,
+                Err(_) => {
+                    return tool_error("COMMIT_UNAVAILABLE", "Could not inspect the task commit.");
+                }
+            };
+        if changed_files.is_empty() {
+            return tool_error(
+                "EMPTY_COMMIT",
+                "The task commit contains no changes to publish.",
+            );
+        }
+        let now_unix = match SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs(),
+            Err(_) => return tool_error("INTERNAL_ERROR", "System clock could not be validated."),
+        };
+        let request_id = push_request_id(
+            now_unix,
+            self.request_sequence.fetch_add(1, Ordering::Relaxed),
+        );
+        let request = crate::storage::NewPushRequest {
+            request_id: request_id.clone(),
+            task_id: self.context.task_id.clone(),
+            agent_id: self.context.agent_id.clone(),
+            repository_id: snapshot.task.repository_id,
+            branch,
+            head_sha,
+            base_sha,
+            title: input.title,
+            body: input.body,
+            expires_at_unix: now_unix.saturating_add(self.context.scope_request_ttl_seconds),
+            correlation_id: format!("corr-{request_id}"),
+        };
+        match self.store.create_push_request(request, now_unix).await {
+            Ok(record) => CallToolResult::structured(json!({
+                "request_id": record.request_id,
+                "task_id": record.task_id,
+                "repository_id": record.repository_id,
+                "branch": record.branch,
+                "head_sha": record.head_sha,
+                "base_sha": record.base_sha,
+                "status": record.status,
+                "expires_at_unix": record.expires_at_unix,
+                "message": "Push request is pending director approval. No GitHub write has happened."
+            })),
+            Err(error) => {
+                eprintln!("Could not persist push request: {error}");
+                tool_error("STORAGE_ERROR", "Could not persist the push request.")
+            }
+        }
+    }
 }
 
 #[tool_handler(
@@ -368,7 +504,7 @@ impl TaskServer {
             ));
         }
 
-        if tool_name == SCOPE_REQUEST_TOOL {
+        if tool_name == SCOPE_REQUEST_TOOL || tool_name == PUSH_REQUEST_TOOL {
             return Ok(snapshot);
         }
 
@@ -409,6 +545,46 @@ pub enum ProgressStatus {
 pub struct ReadFileInput {
     /// Normalized path relative to the isolated task workspace.
     pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushRequestInput {
+    /// Draft pull request title.
+    pub title: String,
+    /// Summary and validation notes shown to the director and in the draft PR.
+    pub body: String,
+}
+
+impl PushRequestInput {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.title.trim().is_empty() || self.title.chars().count() > 200 {
+            return Err("title must be 1..=200 characters");
+        }
+        if self.body.trim().is_empty() || self.body.chars().count() > 5_000 {
+            return Err("body must be 1..=5,000 characters");
+        }
+        Ok(())
+    }
+}
+
+async fn git_workspace_value(workspace: &Path, args: &[&str]) -> Result<String, ()> {
+    let output = Command::new("git")
+        .current_dir(workspace)
+        .args(args)
+        .output()
+        .await
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    String::from_utf8(output.stdout)
+        .map(|value| value.trim().to_owned())
+        .map_err(|_| ())
+}
+
+fn valid_git_sha(sha: &str) -> bool {
+    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn validate_repository_path(path: &str) -> Result<(), &'static str> {
@@ -513,6 +689,10 @@ fn scope_request_id(now_unix: u64, sequence: u64) -> String {
     format!("req-{now_unix}-{}-{sequence}", std::process::id())
 }
 
+fn push_request_id(now_unix: u64, sequence: u64) -> String {
+    format!("push-{now_unix}-{}-{sequence}", std::process::id())
+}
+
 impl ProgressInput {
     fn validate(&self) -> Result<(), &'static str> {
         if self.message.trim().is_empty() {
@@ -563,6 +743,7 @@ mod tests {
     fn task_context(allowed_tools: &[&str], expires_at_unix: u64) -> TaskContext {
         TaskContext {
             schema_version: 1,
+            tenant_id: "default".to_owned(),
             task_id: "task-123".to_owned(),
             agent_id: "agent-456".to_owned(),
             status: crate::context::TaskStatus::Running,
@@ -580,6 +761,21 @@ mod tests {
             scope_request_ttl_seconds: 3_600,
             workspace_root: None,
         }
+    }
+
+    async fn registered_server(
+        context: TaskContext,
+        store: TaskStore,
+        now_unix: u64,
+    ) -> Result<TaskServer, StoreError> {
+        store
+            .for_tenant(&context.tenant_id)?
+            .register_task(&context)
+            .await?;
+        let context = context
+            .validate_at(now_unix)
+            .expect("test task context is valid");
+        TaskServer::new(context, store).await
     }
 
     fn valid_progress() -> ProgressInput {
@@ -637,13 +833,10 @@ mod tests {
 
     #[tokio::test]
     async fn denies_progress_when_the_tool_is_not_granted() {
-        let context = task_context(&[TASK_GET_TOOL], u64::MAX)
-            .validate_at(0)
-            .expect("context is valid");
         let store = TaskStore::open_in_memory().await.expect("database opens");
-        let server = TaskServer::new(context, store)
+        let server = registered_server(task_context(&[TASK_GET_TOOL], u64::MAX), store, 0)
             .await
-            .expect("task is registered");
+            .expect("task context matches a registered task");
 
         let result = server.report_progress(Parameters(valid_progress())).await;
 
@@ -660,13 +853,14 @@ mod tests {
 
     #[tokio::test]
     async fn task_reads_return_progress_persisted_by_the_report_tool() {
-        let context = task_context(&[TASK_GET_TOOL, TASK_PROGRESS_TOOL], u64::MAX)
-            .validate_at(0)
-            .expect("context is valid");
         let store = TaskStore::open_in_memory().await.expect("database opens");
-        let server = TaskServer::new(context, store)
-            .await
-            .expect("task is registered");
+        let server = registered_server(
+            task_context(&[TASK_GET_TOOL, TASK_PROGRESS_TOOL], u64::MAX),
+            store,
+            0,
+        )
+        .await
+        .expect("task context matches a registered task");
         let progress = ProgressInput {
             status: ProgressStatus::Blocked,
             message: "Waiting for a director decision.".to_owned(),
@@ -691,13 +885,10 @@ mod tests {
 
     #[tokio::test]
     async fn denies_task_reads_for_an_expired_session() {
-        let context = task_context(&[TASK_GET_TOOL], 1)
-            .validate_at(0)
-            .expect("context is valid at the supplied time");
         let store = TaskStore::open_in_memory().await.expect("database opens");
-        let server = TaskServer::new(context, store)
+        let server = registered_server(task_context(&[TASK_GET_TOOL], 1), store, 0)
             .await
-            .expect("task is registered");
+            .expect("task context matches a registered task");
 
         let result = server.get_task().await;
 
@@ -718,13 +909,14 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
             .as_secs();
-        let context = task_context(&[TASK_GET_TOOL], now + 3_600)
-            .validate_at(now)
-            .expect("context is valid");
         let store = TaskStore::open_in_memory().await.expect("database opens");
-        let server = TaskServer::new(context, store.clone())
-            .await
-            .expect("task is registered");
+        let server = registered_server(
+            task_context(&[TASK_GET_TOOL], now + 3_600),
+            store.clone(),
+            now,
+        )
+        .await
+        .expect("task context matches a registered task");
 
         let denied = server.report_progress(Parameters(valid_progress())).await;
         assert_eq!(denied.is_error, Some(true));

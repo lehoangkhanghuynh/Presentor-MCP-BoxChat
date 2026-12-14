@@ -3,6 +3,7 @@ use std::{env, error::Error, io, path::PathBuf, process, sync::Arc};
 use presentor_mcp_boxchat::{
     ai_explainer::{BaAgent, GeminiBaAgent},
     bot_config::BotConfig,
+    github::{GitHubAdapter, askpass_response},
     orchestrator::Orchestrator,
     storage::{TaskStore, database_path_from},
     telegram::{ReqwestTelegramClient, TelegramBotRunner},
@@ -10,6 +11,9 @@ use presentor_mcp_boxchat::{
 
 #[tokio::main]
 async fn main() {
+    if handle_git_askpass() {
+        return;
+    }
     if let Err(error) = run().await {
         eprintln!("Telegram orchestrator failed: {error}");
         process::exit(1);
@@ -30,6 +34,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let store = TaskStore::open(&database_path).await?;
 
     let mut orchestrator = Orchestrator::new(config.clone(), store)?;
+    if let Some(github) = GitHubAdapter::from_env()? {
+        eprintln!("GitHub push approval integration enabled");
+        orchestrator = orchestrator.with_github_adapter(Arc::new(github));
+    } else {
+        eprintln!("GITHUB_TOKEN not set; approved GitHub pushes are disabled");
+    }
     match env::var("GEMINI_API_KEY") {
         Ok(api_key) if !api_key.trim().is_empty() => {
             let ba_agent = GeminiBaAgent::new(config.gemini_model.clone(), api_key)?;
@@ -50,6 +60,29 @@ async fn run() -> Result<(), Box<dyn Error>> {
         })
         .await;
     Ok(())
+}
+
+fn handle_git_askpass() -> bool {
+    if env::var("PRESENTOR_GIT_ASKPASS").as_deref() != Ok("1") {
+        return false;
+    }
+    let prompt = env::args_os()
+        .nth(1)
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_default();
+    if !prompt.to_ascii_lowercase().contains("github.com") {
+        return false;
+    }
+    let token = env::var("GITHUB_TOKEN").unwrap_or_default();
+    if token.is_empty() {
+        return false;
+    }
+    let response = askpass_response(&prompt, &token);
+    if response.is_empty() {
+        return false;
+    }
+    println!("{response}");
+    true
 }
 
 fn bot_config_path_from(

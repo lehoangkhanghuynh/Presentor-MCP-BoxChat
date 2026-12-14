@@ -6,6 +6,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY bot_setup.html ./bot_setup.html
 COPY .agents ./.agents
 RUN cargo build --release --locked
 

@@ -19,8 +19,9 @@ and may add stricter guidance, but must not weaken these rules.
   source code, examples, chat messages, reports, or logs.
 - Use approved secret-management and runtime configuration mechanisms.
 - Do not transmit repository contents or secrets to unapproved external
-  services. The only approved external services are the Telegram Bot API and,
-  for the optional `/ask` BA Agent, the Gemini API (see section 10).
+  services. Approved integrations are the Telegram Bot API, the optional
+  Gemini API for `/ask`, and GitHub for a task branch push and draft PR only
+  after the configured director approves that exact push request.
 - Do not use Telegram as a place to store source code, secrets, or the official
   approval record.
 - Avoid printing environment variables or configuration values that may contain
@@ -121,8 +122,9 @@ and may add stricter guidance, but must not weaken these rules.
 - Use the configured SQLite database path and Compose named volume. Do not
   store task state in container logs, Telegram, or an agent-writable workspace.
 - The database file is limited to 128 MiB. Each tenant is limited to 500 task
-  records, 500 progress reports, 500 scope-extension requests, and 1,000 audit
-  events. Do not raise these limits without director approval.
+  records, 500 progress reports, 500 scope-extension requests, 500 push
+  requests, and 1,000 audit events. Do not raise these limits without director
+  approval.
 - Every store query must be scoped to a tenant (`TaskStore::for_tenant`). Never
   add a query that reads or writes rows without a `tenant_id` filter, and never
   let one tenant's identifier, task, request, or grant be resolved from another
@@ -141,10 +143,14 @@ and may add stricter guidance, but must not weaken these rules.
   read-only; do not add a chat to `community_chat_ids` without director
   approval, because its members can read task status and reports.
 - Only the configured director, in the configured director group, may approve or
-  reject a scope extension. Do not add code paths that let another role,
-  an agent, or a bot-originated message approve.
-- Supply `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` only through environment
-  variables. Never put them in `bot-config.json`, examples, logs, or reports.
+  reject a scope extension or approve/reject a GitHub push request. Do not add
+  code paths that let another role, an agent, or a bot-originated message
+  approve.
+- Supply `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, and `GITHUB_TOKEN` only through
+  environment variables. Never put them in `bot-config.json`, examples, logs,
+  or reports. Scope GitHub credentials to the allowed repository and grant only
+  Contents write and Pull requests write; never grant merge permissions to the
+  adapter.
 - `/ask` sends task summaries and a bounded repository snapshot to the Gemini
   API. Do not widen what is sent (more files, larger limits, files the snapshot
   currently excludes such as `.env*`, keys, databases, and logs) or change the

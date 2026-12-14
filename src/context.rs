@@ -15,10 +15,16 @@ fn default_scope_request_ttl_seconds() -> u64 {
     60 * 60
 }
 
+fn default_tenant_id() -> String {
+    "default".to_owned()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TaskContext {
     pub schema_version: u32,
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
     pub task_id: String,
     pub agent_id: String,
     pub status: TaskStatus,
@@ -73,6 +79,7 @@ impl TaskContext {
         }
 
         validate_id("task_id", &self.task_id)?;
+        validate_tenant_id(&self.tenant_id)?;
         validate_id("agent_id", &self.agent_id)?;
         validate_id("repository_id", &self.repository_id)?;
         validate_id("workspace_id", &self.workspace_id)?;
@@ -109,6 +116,18 @@ impl TaskContext {
             .iter()
             .any(|allowed| allowed == tool_name)
     }
+}
+
+fn validate_tenant_id(value: &str) -> Result<(), ContextValidationError> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(ContextValidationError::InvalidTenantId);
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -148,6 +167,7 @@ pub enum ContextValidationError {
     NoAllowedTools,
     SessionExpired,
     InvalidScopeRequestTtl,
+    InvalidTenantId,
 }
 
 impl std::fmt::Display for ContextValidationError {
@@ -164,6 +184,7 @@ impl std::fmt::Display for ContextValidationError {
             Self::InvalidScopeRequestTtl => {
                 formatter.write_str("scope request TTL must be between 1 and 86400 seconds")
             }
+            Self::InvalidTenantId => formatter.write_str("tenant ID is invalid"),
         }
     }
 }
@@ -177,6 +198,7 @@ mod tests {
     fn valid_context() -> TaskContext {
         TaskContext {
             schema_version: 1,
+            tenant_id: "default".to_owned(),
             task_id: "task-123".to_owned(),
             agent_id: "agent-456".to_owned(),
             status: TaskStatus::Running,

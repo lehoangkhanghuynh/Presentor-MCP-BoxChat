@@ -3,6 +3,7 @@ pub mod ai_explainer;
 pub mod bot_config;
 pub mod context;
 pub mod gateway;
+pub mod github;
 pub mod orchestrator;
 pub mod provider_portal;
 pub mod repo_context;

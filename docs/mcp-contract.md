@@ -3,16 +3,20 @@
 **Status:** Initial design  
 **Scope:** First version of the MCP interface owned by this project  
 **Implementation:** Rust stdio prototype. `tasks.get`,
-`tasks.report_progress`, and `permissions.request_scope_extension` are
-implemented with bounded SQLite persistence. The server enforces approved scope
-grants. The Telegram orchestrator creates tasks and context files, processes
-director decisions, and delivers pending scope-extension prompts (see
-`README.md`).
+`tasks.report_progress`, `permissions.request_scope_extension`, and
+`repositories.request_push` are implemented with bounded SQLite persistence.
+The Telegram orchestrator delivers push requests to the director, records the
+director's decision, and uses the trusted GitHub adapter to push an approved
+task branch and open a draft PR (see `README.md`).
 
-**Tenancy:** the SQLite schema (v4) tags every row with a `tenant_id` and the
+**Tenancy:** the SQLite schema (v6) tags every row with a `tenant_id` and the
 store enforces it, so a session can only read or change its own tenant's tasks,
-progress, scope requests, and grants. The task context does not carry a tenant
-yet; until it does, the MCP server runs as the `default` tenant.
+projects, progress, scope requests, grants, push requests, and audit events.
+The gateway resolves tenant identity from the configured Telegram chat ID. The
+orchestrator writes that identity into the trusted task context, and the MCP
+server scopes its store to that tenant and verifies the context matches an
+already-created active task before serving tools. Legacy contexts without a
+tenant ID resolve to `default`.
 
 This document defines the first tool contract for the project's own MCP
 service. It does not configure or depend on an MCP server from another
@@ -50,8 +54,11 @@ Telegram Bot -> Orchestrator -> Agent Runner -> Project MCP Service
   Codex CLI with `workspace-write` sandboxing. Codex starts the task-scoped MCP
   process through its stdio MCP configuration. The runner maps only the default
   repository ID to `repo_root` and allows a configured 1–4 concurrent jobs
-  (default 2). Work is still manually divided into independent tasks; no
-  project-level dependencies or cross-agent coordination exist yet.
+  (default 2). Projects can group work items and show aggregate status, but
+  work is still manually divided; dependency scheduling, result synthesis,
+  and cross-agent status tools do not exist yet. GitHub writes require
+  `GITHUB_TOKEN`; the token is held by the orchestrator and stripped from the
+  Codex process environment.
   This host runner is development-only because Codex shares the orchestrator's
   OS identity and may read files outside its writable worktree. Do not use it
   with sensitive task data until container or service-account isolation exists.
@@ -71,6 +78,7 @@ Each agent session is bound to:
 
 | Context field | Meaning |
 | --- | --- |
+| `tenant_id` | Tenant resolved from the configured Telegram chat; scopes every MCP store query. |
 | `task_id` | The single task this session may act on. |
 | `agent_id` | The agent identity for audit and authorization. |
 | `status` | The current task state supplied by the orchestrator. |
@@ -82,8 +90,10 @@ Each agent session is bound to:
 
 This context is established outside tool input and must not be agent-editable.
 The orchestrator writes it as `<task-id>.context.json` in `context_output_dir`
-(schema version 1; unknown fields are rejected). The exact authentication
-mechanism is a later deployment decision.
+(schema version 1; unknown fields are rejected). The tenant ID is derived from
+the configured chat binding, never from an agent tool argument. The MCP stdio
+transport relies on this trusted context file and is not a remote
+authentication mechanism.
 
 On every tool call the server checks, in order: the session has not expired;
 the bound task exists in SQLite; the task is in an active state (`assigned`,
@@ -271,9 +281,12 @@ The server must reject a run ID belonging to another task. Return the final
 status and bounded output summary; do not expose environment variables or
 secret values.
 
-### `repositories.create_pull_request`
+### `repositories.request_push`
 
-Create a pull/merge request for the current task branch, for human review.
+Request, but do not perform, a push of the current task branch and creation of a
+draft pull request. The request is accepted only after the task is
+`ready_for_review`, the worktree is clean, and the assigned branch contains a
+commit. The server records the exact head and parent commit IDs.
 
 Input:
 
@@ -284,10 +297,18 @@ Input:
 }
 ```
 
-The server derives repository and branch from the task context; the agent
-cannot select a different repository or base branch. Require task-scoped
-authorization and configured validation policy. This tool can publish code
-for review but cannot merge it.
+The server derives repository, branch, and commit IDs from the task context and
+Git worktree; the agent cannot select another repository or branch. The tool
+only writes a tenant-scoped pending request. It never contacts GitHub or pushes
+code. Only the configured director in the configured director group may approve
+it with `/push approve <request-id>`.
+
+After approval, the orchestrator rechecks the worktree, remote URL, branch, and
+commit before pushing only that task branch and opening a draft PR. GitHub
+credentials stay in the orchestrator; Codex receives no token. The adapter has
+no merge operation. A push failure leaves the approval bound to the same
+request and commit so the director can retry; a changed or dirty worktree is
+rejected.
 
 ### `permissions.request_scope_extension`
 
@@ -323,8 +344,9 @@ Rules:
 - The agent may request only named tools supported by the server; wildcards,
   arbitrary commands, and unrestricted access are invalid. The orchestrator's
   supported list is `tasks.get`, `tasks.report_progress`,
-  `repositories.read_file`, `repositories.list_changes`,
-  `repositories.create_pull_request`, `checks.run`, and `checks.get_result`.
+  `repositories.read_file`, `repositories.list_changes`, `checks.run`, and
+  `checks.get_result`. `repositories.request_push` is a separate request-only
+  tool and does not grant GitHub access.
 - Resource constraints must be explicit and limited to the current task's
   authorized repository/workspace. Another repository or a separate task
   requires a separate task setup.
