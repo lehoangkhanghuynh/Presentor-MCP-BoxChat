@@ -3198,12 +3198,13 @@ mod tests {
                 .expect("record progress");
         }
 
+        let tenant_id = store.tenant_id().to_owned();
         let report_count = store
             .connection
-            .call(|connection| {
+            .call(move |connection| {
                 connection.query_row(
                     "SELECT COUNT(*) FROM progress_reports WHERE tenant_id = ?1",
-                    [store.tenant_id()],
+                    [tenant_id.as_str()],
                     |row| row.get::<_, i64>(0),
                 )
             })
