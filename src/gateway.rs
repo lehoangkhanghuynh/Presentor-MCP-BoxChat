@@ -59,6 +59,7 @@ pub enum BotCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthorizedCommand {
+    pub tenant_id: String,
     pub chat_id: i64,
     pub message_id: i64,
     pub actor_user_id: i64,
@@ -158,6 +159,10 @@ impl BotGateway {
         }
 
         Ok(AuthorizedCommand {
+            tenant_id: config
+                .tenant_id_for_chat(message.chat_id)
+                .ok_or(GatewayError::UnauthorizedChat)?
+                .to_owned(),
             chat_id: message.chat_id,
             message_id: message.message_id,
             actor_user_id: message.sender_user_id,
@@ -508,6 +513,7 @@ mod tests {
     fn test_config() -> BotConfig {
         BotConfig {
             schema_version: 1,
+            tenants: Vec::new(),
             allowed_chat_ids: vec![-1001, -1002],
             community_chat_ids: vec![-1003],
             director_chat_id: -1001,

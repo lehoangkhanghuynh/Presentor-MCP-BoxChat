@@ -22,8 +22,9 @@ interface for software agents working on company code repositories.
 > `repo_root`.
 >
 > `provider-portal` serves an HTTPS credential-entry page for OpenAI, Gemini,
-> and Anthropic keys. Keys are encrypted in a separate database. Tenant group
-> routing and provider-backed task execution remain planned.
+> and Anthropic keys. Keys are encrypted in a separate database. Telegram chat
+> groups can be bound to tenant IDs with tenant-specific access/repository
+> policies; stored provider credentials are not yet used for task execution.
 >
 > The optional Codex runner now receives the built-in Ponytail Agent Skill.
 > Graphify can be connected through a configured local stdio MCP server and a
@@ -31,13 +32,13 @@ interface for software agents working on company code repositories.
 > layout. Tenant-selected model providers and tenant-registered MCP agents are
 > still planned; stored provider keys are not yet used by task execution.
 >
-> Not implemented yet: mapping Telegram groups to tenants and routing task
-> execution through a tenant's stored provider, automatic recovery of
+> Not implemented yet: routing task execution through a tenant's stored provider, automatic recovery of
 > interrupted runner jobs, container-level runner isolation, remaining MCP
 > repository/check tools, dependency scheduling, result synthesis, and automatic
-> Telegram progress notifications. The SQLite store is tenant-aware (schema v6),
-> but bot configuration, gateway, and MCP task context still run as one
-> `default` tenant. The host runner remains a development prototype.
+> Telegram progress notifications. The SQLite store, Telegram gateway, task
+> orchestrator, task context, and MCP server now carry a chat-bound tenant ID.
+> Legacy configuration without `tenants` continues to use the `default` tenant.
+> The host runner remains a development prototype.
 
 ## Product goal
 
@@ -61,11 +62,13 @@ implementation copied from another repository.
 The target is multi-tenant: several organizations share one deployment, each
 with its own users, repositories, agents, and quotas. Done so far: the storage
 layer (`TaskStore::for_tenant`) isolates tasks, progress, scope requests,
-grants, and audit events by `tenant_id` and enforces quotas per tenant;
-databases from schema v2 migrate to the `default` tenant. Still single-tenant:
-`bot-config.json` (one director group and one repository allowlist), the
-gateway, and the MCP task context. Billing, PostgreSQL row-level security,
-per-tenant databases, and multiple agent runtimes are out of scope for now.
+grants, projects, push requests, and audit events by `tenant_id` and enforces
+quotas per tenant. Bot configuration maps Telegram groups and their
+role/repository allowlists to tenant IDs. The gateway derives tenant identity
+from the authenticated chat ID, and the MCP service verifies task context
+against an active task stored for that tenant. Databases from schema v2 migrate
+to the `default` tenant. Billing, PostgreSQL row-level security, per-tenant
+databases, and provider-backed task execution remain out of scope.
 
 ## Architecture
 
@@ -383,6 +386,7 @@ Main `bot-config.json` fields (unknown fields are rejected):
 
 | Field | Meaning |
 | --- | --- |
+| `tenants` | Optional additional tenant entries with a unique `tenant_id`, allowed/community chat IDs, tenant director and role lists, and a tenant repository allowlist. The legacy top-level fields continue to define the `default` tenant. |
 | `allowed_chat_ids` | Chats that may use the bot; must be non-empty. |
 | `community_chat_ids` | Optional chats with read-only access and `/ask`. |
 | `director_chat_id`, `director_user_id` | The only identity that may approve or reject scope extensions; the chat must also be in `allowed_chat_ids`. |
@@ -398,6 +402,29 @@ Main `bot-config.json` fields (unknown fields are rejected):
 | `repo_root` | Local checkout for `/ask`; when `agent_runner` is set, it also maps to `default_repository_id`. |
 | `agent_runner` | Optional Codex CLI, workspace root, and bounded concurrency (1–4; default 2). Requires Codex CLI, Git, and the MCP server binary beside the orchestrator. |
 | `gemini_model`, `ask_cooldown_seconds` | BA Agent model and per-user cooldown (default 20; maximum 3,600). |
+
+Existing configurations may omit `tenants`; they continue to use the `default`
+tenant. Each configured chat belongs to exactly one tenant, and roles are
+independent between tenants. The current runner maps one local checkout, so
+when `agent_runner` is enabled all tenant default repositories must match the
+top-level `default_repository_id`.
+
+Each `tenants` entry has this shape:
+
+```json
+{
+  "tenant_id": "acme",
+  "allowed_chat_ids": [-1002222222222],
+  "community_chat_ids": [],
+  "director_chat_id": -1002222222222,
+  "director_user_id": 200000001,
+  "approver_user_ids": [],
+  "requester_user_ids": [200000002],
+  "viewer_user_ids": [],
+  "default_repository_id": "acme/app",
+  "allowed_repositories": ["acme/app"]
+}
+```
 
 To enable the runner, add this optional object to `bot-config.json`:
 

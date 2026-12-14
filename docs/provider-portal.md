@@ -53,11 +53,10 @@ bound as authenticated data. Plaintext API keys are not returned by the web
 API, logged, or passed to the agent subprocess. The server decrypts a key only
 when the trusted application requests that tenant's credential.
 
-This is the credential intake component. The Telegram gateway still uses the
-single-tenant bot configuration, and the Codex CLI runner still uses the host's
-Codex login. Per-tenant Telegram group mapping and provider-backed task
-execution are not implemented yet. A saved key is therefore not yet selected
-by a task runner.
+This is the credential intake component. The Telegram gateway can map
+configured chat groups to tenant IDs, but the Codex CLI runner still uses the
+host's Codex login. Provider-backed task execution is not implemented yet, so
+a saved key is not selected by a task runner.
 
 The Codex runner now supports the built-in Ponytail skill and an optional local
 Graphify MCP connection. This does not connect the tenant's selected provider

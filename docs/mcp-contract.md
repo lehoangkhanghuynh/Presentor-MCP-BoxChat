@@ -11,8 +11,12 @@ task branch and open a draft PR (see `README.md`).
 
 **Tenancy:** the SQLite schema (v6) tags every row with a `tenant_id` and the
 store enforces it, so a session can only read or change its own tenant's tasks,
-projects, progress, scope requests, and grants. The task context does not carry
-a tenant yet; until it does, the MCP server runs as the `default` tenant.
+projects, progress, scope requests, grants, push requests, and audit events.
+The gateway resolves tenant identity from the configured Telegram chat ID. The
+orchestrator writes that identity into the trusted task context, and the MCP
+server scopes its store to that tenant and verifies the context matches an
+already-created active task before serving tools. Legacy contexts without a
+tenant ID resolve to `default`.
 
 This document defines the first tool contract for the project's own MCP
 service. It does not configure or depend on an MCP server from another
@@ -74,6 +78,7 @@ Each agent session is bound to:
 
 | Context field | Meaning |
 | --- | --- |
+| `tenant_id` | Tenant resolved from the configured Telegram chat; scopes every MCP store query. |
 | `task_id` | The single task this session may act on. |
 | `agent_id` | The agent identity for audit and authorization. |
 | `status` | The current task state supplied by the orchestrator. |
@@ -85,8 +90,10 @@ Each agent session is bound to:
 
 This context is established outside tool input and must not be agent-editable.
 The orchestrator writes it as `<task-id>.context.json` in `context_output_dir`
-(schema version 1; unknown fields are rejected). The exact authentication
-mechanism is a later deployment decision.
+(schema version 1; unknown fields are rejected). The tenant ID is derived from
+the configured chat binding, never from an agent tool argument. The MCP stdio
+transport relies on this trusted context file and is not a remote
+authentication mechanism.
 
 On every tool call the server checks, in order: the session has not expired;
 the bound task exists in SQLite; the task is in an active state (`assigned`,

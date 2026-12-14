@@ -32,6 +32,18 @@ const MAX_PUSH_REQUESTS: i64 = 500;
 const MAX_AUDIT_EVENTS: i64 = 1_000;
 const CLOSED_TASK_RETENTION_SECONDS: u64 = 90 * 24 * 60 * 60;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+type PersistedTaskContext = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
 
 const SCHEMA_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks (
@@ -401,7 +413,8 @@ impl TaskStore {
                 let mut work_items = Vec::new();
                 for row in rows {
                     let (task_id, agent_id, status, title, branch) = row?;
-                    let latest_progress = query_latest_progress(&transaction, &task_id, &agent_id)?;
+                    let latest_progress =
+                        query_latest_progress(&transaction, &tenant_id, &task_id, &agent_id)?;
                     work_items.push(ProjectWorkItem {
                         task_id,
                         agent_id,
@@ -425,6 +438,58 @@ impl TaskStore {
     pub async fn register_task(&self, context: &TaskContext) -> Result<(), StoreError> {
         let now_unix = current_unix_time().map_err(StoreError::Io)?;
         self.register_task_at(context, now_unix).await
+    }
+
+    /// Confirms a task context belongs to an already-created task in this
+    /// tenant. MCP sessions must not create or overwrite task authority from a
+    /// context file supplied at process startup.
+    pub async fn verify_task_context(&self, context: &TaskContext) -> Result<(), StoreError> {
+        if context.tenant_id != self.tenant_id.as_ref() {
+            return Err(StoreError::TaskContextMismatch);
+        }
+        let tenant_id = self.tenant_id.to_string();
+        let task_id = context.task_id.clone();
+        let agent_id = context.agent_id.clone();
+        let title = context.title.clone();
+        let description = context.description.clone();
+        let repository_id = context.repository_id.clone();
+        let workspace_id = context.workspace_id.clone();
+        let branch = context.branch.clone();
+        let acceptance_criteria = serde_json::to_string(&context.acceptance_criteria)
+            .map_err(StoreError::Serialization)?;
+        let allowed_tools =
+            serde_json::to_string(&context.allowed_tools).map_err(StoreError::Serialization)?;
+        let expires_at_unix = context.expires_at_unix.to_string();
+        let matches = self
+            .connection
+            .call(move |connection| {
+                let stored: Option<PersistedTaskContext> = connection
+                    .query_row(
+                        "SELECT agent_id, status, title, description, repository_id, workspace_id, branch, acceptance_criteria_json, allowed_tools_json, expires_at_unix FROM tasks WHERE tenant_id = ?1 AND task_id = ?2",
+                        params![tenant_id, task_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?)),
+                    )
+                    .optional()?;
+                Ok(stored.is_some_and(|(stored_agent, status, stored_title, stored_description, stored_repo, stored_workspace, stored_branch, stored_criteria, stored_tools, stored_expiry)| {
+                    stored_agent == agent_id
+                        && is_active_agent_task_status(&status)
+                        && stored_title == title
+                        && stored_description == description
+                        && stored_repo == repository_id
+                        && stored_workspace == workspace_id
+                        && stored_branch == branch
+                        && stored_criteria == acceptance_criteria
+                        && stored_tools == allowed_tools
+                        && stored_expiry == expires_at_unix
+                }))
+            })
+            .await
+            .map_err(StoreError::Database)?;
+        if matches {
+            Ok(())
+        } else {
+            Err(StoreError::TaskContextMismatch)
+        }
     }
 
     async fn register_task_at(
@@ -456,23 +521,19 @@ impl TaskStore {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.execute(
-                    "DELETE FROM tasks WHERE closed_at_unix IS NOT NULL AND closed_at_unix <= ?1",
-                    [retention_cutoff],
+                    "DELETE FROM tasks WHERE tenant_id = ?1 AND closed_at_unix IS NOT NULL AND closed_at_unix <= ?2",
+                    params![tenant_id, retention_cutoff],
                 )?;
 
-                let existing_task: Option<(String, String)> = transaction
+                let existing_task: Option<String> = transaction
                     .query_row(
-                        "SELECT tenant_id, status FROM tasks WHERE task_id = ?1",
-                        [&task_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        "SELECT status FROM tasks WHERE task_id = ?1 AND tenant_id = ?2",
+                        params![task_id, tenant_id],
+                        |row| row.get(0),
                     )
                     .optional()?;
                 match existing_task {
-                    Some((owner, _)) if owner != tenant_id => {
-                        transaction.rollback()?;
-                        return Ok(RegisterOutcome::OwnedByAnotherTenant);
-                    }
-                    Some((_, status)) if !is_active_agent_task_status(&status) => {
+                    Some(status) if !is_active_agent_task_status(&status) => {
                         transaction.rollback()?;
                         return Ok(RegisterOutcome::Inactive);
                     }
@@ -490,7 +551,7 @@ impl TaskStore {
                     }
                 }
 
-                transaction.execute(
+                let changed = transaction.execute(
                     r#"
                     INSERT INTO tasks (
                         task_id, agent_id, status, title, description, repository_id,
@@ -536,6 +597,10 @@ impl TaskStore {
                         tenant_id
                     ],
                 )?;
+                if changed == 0 {
+                    transaction.rollback()?;
+                    return Ok(RegisterOutcome::OwnedByAnotherTenant);
+                }
                 transaction.commit()?;
                 Ok(RegisterOutcome::Registered)
             })
@@ -592,7 +657,8 @@ impl TaskStore {
                     transaction.commit()?;
                     return Ok(None);
                 };
-                let latest_progress = query_latest_progress(&transaction, &task.0, &task.1)?;
+                let latest_progress =
+                    query_latest_progress(&transaction, &tenant_id, &task.0, &task.1)?;
                 transaction.commit()?;
                 Ok(Some((task, latest_progress)))
             })
@@ -651,8 +717,8 @@ impl TaskStore {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.execute(
-                    "DELETE FROM tasks WHERE closed_at_unix IS NOT NULL AND closed_at_unix <= ?1",
-                    [retention_cutoff],
+                    "DELETE FROM tasks WHERE tenant_id = ?1 AND closed_at_unix IS NOT NULL AND closed_at_unix <= ?2",
+                    params![tenant_id, retention_cutoff],
                 )?;
                 let closed_at_unix = (status == "ready_for_review").then_some(now_unix);
                 let updated = transaction.execute(
@@ -1047,8 +1113,8 @@ impl TaskStore {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 transaction.execute(
-                    "DELETE FROM tasks WHERE closed_at_unix IS NOT NULL AND closed_at_unix <= ?1",
-                    [retention_cutoff],
+                    "DELETE FROM tasks WHERE tenant_id = ?1 AND closed_at_unix IS NOT NULL AND closed_at_unix <= ?2",
+                    params![tenant_id, retention_cutoff],
                 )?;
 
                 let exists: bool = transaction.query_row(
@@ -1367,7 +1433,7 @@ impl TaskStore {
                     transaction.execute(
                         r#"
                         DELETE FROM scope_extension_requests
-                        WHERE request_id IN (
+                        WHERE tenant_id = ?1 AND request_id IN (
                             SELECT request_id FROM scope_extension_requests
                             WHERE tenant_id = ?1 AND status != 'pending'
                             ORDER BY requested_at_unix ASC
@@ -1539,8 +1605,8 @@ impl TaskStore {
                 }
                 if req.expires_at_unix <= now_unix {
                     transaction.execute(
-                        "UPDATE scope_extension_requests SET status = 'expired' WHERE request_id = ?1",
-                        [&request_id],
+                        "UPDATE scope_extension_requests SET status = 'expired' WHERE request_id = ?1 AND tenant_id = ?2",
+                        params![request_id, tenant_id],
                     )?;
                     transaction.commit()?;
                     return Ok(Err(StoreError::ScopeRequestExpired));
@@ -1784,7 +1850,7 @@ impl TaskStore {
                     r#"
                     SELECT g.granted_tools_json
                     FROM scope_grants g
-                    INNER JOIN tasks t ON t.task_id = g.task_id
+                    INNER JOIN tasks t ON t.task_id = g.task_id AND t.tenant_id = g.tenant_id
                     WHERE g.task_id = ?1
                       AND g.agent_id = ?2
                       AND g.tenant_id = ?4
@@ -1840,7 +1906,7 @@ impl TaskStore {
                     r#"
                     SELECT g.granted_tools_json, g.resource_constraints_json
                     FROM scope_grants g
-                    INNER JOIN tasks t ON t.task_id = g.task_id
+                    INNER JOIN tasks t ON t.task_id = g.task_id AND t.tenant_id = g.tenant_id
                     WHERE g.task_id = ?1
                       AND g.agent_id = ?2
                       AND g.tenant_id = ?4
@@ -1966,11 +2032,12 @@ impl TaskStore {
     #[cfg(test)]
     async fn task_exists(&self, task_id: &str) -> Result<bool, StoreError> {
         let task_id = task_id.to_owned();
+        let tenant_id = self.tenant_id.to_string();
         self.connection
             .call(move |connection| {
                 connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = ?1)",
-                    [task_id],
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE tenant_id = ?1 AND task_id = ?2)",
+                    params![tenant_id, task_id],
                     |row| row.get(0),
                 )
             })
@@ -1982,11 +2049,12 @@ impl TaskStore {
     async fn prune_closed_tasks_at(&self, now_unix: u64) -> Result<(), StoreError> {
         let cutoff =
             to_sqlite_timestamp(now_unix)?.saturating_sub(CLOSED_TASK_RETENTION_SECONDS as i64);
+        let tenant_id = self.tenant_id.to_string();
         self.connection
             .call(move |connection| {
                 connection.execute(
-                    "DELETE FROM tasks WHERE closed_at_unix IS NOT NULL AND closed_at_unix <= ?1",
-                    [cutoff],
+                    "DELETE FROM tasks WHERE tenant_id = ?1 AND closed_at_unix IS NOT NULL AND closed_at_unix <= ?2",
+                    params![tenant_id, cutoff],
                 )?;
                 Ok(())
             })
@@ -2268,6 +2336,7 @@ pub enum StoreError {
     ProjectRepositoryMismatch,
     DuplicateTaskId,
     TaskNotFound,
+    TaskContextMismatch,
     TaskNotActive,
     InvalidProgressStatus,
     InvalidTaskStatus,
@@ -2312,6 +2381,9 @@ impl std::fmt::Display for StoreError {
             }
             Self::DuplicateTaskId => formatter.write_str("task ID already exists"),
             Self::TaskNotFound => formatter.write_str("task is not registered for this agent"),
+            Self::TaskContextMismatch => {
+                formatter.write_str("task context does not match an active task in this tenant")
+            }
             Self::TaskNotActive => formatter.write_str("task is no longer active"),
             Self::InvalidProgressStatus => formatter.write_str("invalid progress status"),
             Self::InvalidTaskStatus => formatter.write_str("invalid persisted task status"),
@@ -2660,24 +2732,25 @@ fn query_orchestrator_task(
         rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(err))
     })?;
     let expires_at_unix = row.12.parse::<u64>().unwrap_or(0);
-    let latest_progress = query_latest_progress(connection, &row.0, &row.1)?;
+    let latest_progress = query_latest_progress(connection, tenant_id, &row.0, &row.1)?;
     let now_sqlite = i64::try_from(current_unix_time().unwrap_or(0)).unwrap_or(i64::MAX);
     let active_grants_count: i64 = connection.query_row(
         r#"
         SELECT COUNT(*)
         FROM scope_grants
-        WHERE task_id = ?1 AND revoked_at_unix IS NULL AND expires_at_unix > ?2
+        WHERE tenant_id = ?3 AND task_id = ?1
+          AND revoked_at_unix IS NULL AND expires_at_unix > ?2
         "#,
-        params![row.0, now_sqlite],
+        params![row.0, now_sqlite, tenant_id],
         |count_row| count_row.get(0),
     )?;
     let pending_requests_count: i64 = connection.query_row(
         r#"
         SELECT COUNT(*)
         FROM scope_extension_requests
-        WHERE task_id = ?1 AND status = 'pending'
+        WHERE tenant_id = ?2 AND task_id = ?1 AND status = 'pending'
         "#,
-        [&row.0],
+        params![row.0, tenant_id],
         |count_row| count_row.get(0),
     )?;
 
@@ -2856,6 +2929,7 @@ fn to_sqlite_timestamp_rusqlite(timestamp: u64) -> rusqlite::Result<i64> {
 
 fn query_latest_progress(
     connection: &rusqlite::Connection,
+    tenant_id: &str,
     task_id: &str,
     agent_id: &str,
 ) -> rusqlite::Result<Option<StoredProgress>> {
@@ -2864,11 +2938,11 @@ fn query_latest_progress(
             r#"
             SELECT task_id, agent_id, status, message, blocker, reported_at_unix
             FROM progress_reports
-            WHERE task_id = ?1 AND agent_id = ?2
+            WHERE tenant_id = ?1 AND task_id = ?2 AND agent_id = ?3
             ORDER BY reported_at_unix DESC, id DESC
             LIMIT 1
             "#,
-            params![task_id, agent_id],
+            params![tenant_id, task_id, agent_id],
             |row| {
                 let status: String = row.get(2)?;
                 if !matches!(status.as_str(), "running" | "blocked" | "ready_for_review") {
@@ -2924,6 +2998,7 @@ mod tests {
     fn task_context(task_id: &str, status: TaskStatus) -> TaskContext {
         TaskContext {
             schema_version: 1,
+            tenant_id: "default".to_owned(),
             task_id: task_id.to_owned(),
             agent_id: format!("agent-{task_id}"),
             status,
@@ -3126,9 +3201,11 @@ mod tests {
         let report_count = store
             .connection
             .call(|connection| {
-                connection.query_row("SELECT COUNT(*) FROM progress_reports", [], |row| {
-                    row.get::<_, i64>(0)
-                })
+                connection.query_row(
+                    "SELECT COUNT(*) FROM progress_reports WHERE tenant_id = ?1",
+                    [store.tenant_id()],
+                    |row| row.get::<_, i64>(0),
+                )
             })
             .await
             .expect("count progress reports");

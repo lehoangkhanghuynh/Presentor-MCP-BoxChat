@@ -86,14 +86,15 @@ impl CodexTaskRunner {
         let runner = Arc::clone(self);
         tokio::spawn(async move {
             let result = runner.run(context.clone(), cancel_rx).await;
+            let tenant_store = runner.store.for_tenant(&context.tenant_id);
             if let Err(error) = result {
                 runner
                     .record_blocked(&context, error.public_message())
                     .await;
-            } else if let Ok(Some(snapshot)) = runner
-                .store
-                .task_snapshot(&context.task_id, &context.agent_id)
-                .await
+            } else if let Ok(tenant_store) = tenant_store
+                && let Ok(Some(snapshot)) = tenant_store
+                    .task_snapshot(&context.task_id, &context.agent_id)
+                    .await
                 && snapshot.task.status != "ready_for_review"
             {
                 runner
@@ -321,8 +322,10 @@ impl CodexTaskRunner {
 
     async fn record_blocked(&self, context: &TaskContext, reason: &str) {
         let message = format!("Agent runner stopped: {reason}");
-        let _ = self
-            .store
+        let Ok(store) = self.store.for_tenant(&context.tenant_id) else {
+            return;
+        };
+        let _ = store
             .record_progress(
                 &context.task_id,
                 &context.agent_id,

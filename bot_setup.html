@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Thiết lập bot Telegram</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; max-width: 620px; margin: 48px auto; padding: 0 20px; color: #18212f; }
+    label { display: block; margin-top: 20px; font-weight: 650; }
+    input { box-sizing: border-box; width: 100%; padding: 11px; margin-top: 7px; font: inherit; }
+    button { margin-top: 24px; padding: 11px 18px; font: inherit; cursor: pointer; }
+    .note { padding: 12px 14px; background: #f0f4f8; border-radius: 6px; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <h1>Thiết lập bot Telegram</h1>
+  <p class="note">Trang này chỉ chạy trên máy của bạn và lưu ID vào <code>bot-config.local.json</code>. Không nhập token bot ở đây. Link mời nhóm không thay thế được chat ID.</p>
+  <form action="/save" method="post">
+    <input type="hidden" name="csrf_token" value="{{CSRF_TOKEN}}">
+    <label for="group_chat_id">Telegram group chat ID</label>
+    <input id="group_chat_id" name="group_chat_id" type="text" inputmode="numeric" placeholder="Ví dụ: -1001234567890" required>
+    <label for="telegram_user_id">Telegram user ID của bạn</label>
+    <input id="telegram_user_id" name="telegram_user_id" type="text" inputmode="numeric" placeholder="Ví dụ: 123456789" required>
+    <p class="note">Cấu hình sẽ cho tài khoản này quyền director và requester trong nhóm đã nhập. Hãy chỉ dùng nhóm riêng mà bạn quản lý.</p>
+    <button type="submit">Lưu cấu hình local</button>
+  </form>
+</body>
+</html>

@@ -50,7 +50,8 @@ pub struct TaskServer {
 impl TaskServer {
     pub async fn new(context: ValidatedTaskContext, store: TaskStore) -> Result<Self, StoreError> {
         let context = context.into_inner();
-        store.register_task(&context).await?;
+        let store = store.for_tenant(&context.tenant_id)?;
+        store.verify_task_context(&context).await?;
         Ok(Self {
             context: Arc::new(context),
             store,
@@ -742,6 +743,7 @@ mod tests {
     fn task_context(allowed_tools: &[&str], expires_at_unix: u64) -> TaskContext {
         TaskContext {
             schema_version: 1,
+            tenant_id: "default".to_owned(),
             task_id: "task-123".to_owned(),
             agent_id: "agent-456".to_owned(),
             status: crate::context::TaskStatus::Running,
@@ -759,6 +761,21 @@ mod tests {
             scope_request_ttl_seconds: 3_600,
             workspace_root: None,
         }
+    }
+
+    async fn registered_server(
+        context: TaskContext,
+        store: TaskStore,
+        now_unix: u64,
+    ) -> Result<TaskServer, StoreError> {
+        store
+            .for_tenant(&context.tenant_id)?
+            .register_task(&context)
+            .await?;
+        let context = context
+            .validate_at(now_unix)
+            .expect("test task context is valid");
+        TaskServer::new(context, store).await
     }
 
     fn valid_progress() -> ProgressInput {
@@ -816,13 +833,10 @@ mod tests {
 
     #[tokio::test]
     async fn denies_progress_when_the_tool_is_not_granted() {
-        let context = task_context(&[TASK_GET_TOOL], u64::MAX)
-            .validate_at(0)
-            .expect("context is valid");
         let store = TaskStore::open_in_memory().await.expect("database opens");
-        let server = TaskServer::new(context, store)
+        let server = registered_server(task_context(&[TASK_GET_TOOL], u64::MAX), store, 0)
             .await
-            .expect("task is registered");
+            .expect("task context matches a registered task");
 
         let result = server.report_progress(Parameters(valid_progress())).await;
 
@@ -839,13 +853,14 @@ mod tests {
 
     #[tokio::test]
     async fn task_reads_return_progress_persisted_by_the_report_tool() {
-        let context = task_context(&[TASK_GET_TOOL, TASK_PROGRESS_TOOL], u64::MAX)
-            .validate_at(0)
-            .expect("context is valid");
         let store = TaskStore::open_in_memory().await.expect("database opens");
-        let server = TaskServer::new(context, store)
-            .await
-            .expect("task is registered");
+        let server = registered_server(
+            task_context(&[TASK_GET_TOOL, TASK_PROGRESS_TOOL], u64::MAX),
+            store,
+            0,
+        )
+        .await
+        .expect("task context matches a registered task");
         let progress = ProgressInput {
             status: ProgressStatus::Blocked,
             message: "Waiting for a director decision.".to_owned(),
@@ -870,13 +885,10 @@ mod tests {
 
     #[tokio::test]
     async fn denies_task_reads_for_an_expired_session() {
-        let context = task_context(&[TASK_GET_TOOL], 1)
-            .validate_at(0)
-            .expect("context is valid at the supplied time");
         let store = TaskStore::open_in_memory().await.expect("database opens");
-        let server = TaskServer::new(context, store)
+        let server = registered_server(task_context(&[TASK_GET_TOOL], 1), store, 0)
             .await
-            .expect("task is registered");
+            .expect("task context matches a registered task");
 
         let result = server.get_task().await;
 
@@ -897,13 +909,14 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock")
             .as_secs();
-        let context = task_context(&[TASK_GET_TOOL], now + 3_600)
-            .validate_at(now)
-            .expect("context is valid");
         let store = TaskStore::open_in_memory().await.expect("database opens");
-        let server = TaskServer::new(context, store.clone())
-            .await
-            .expect("task is registered");
+        let server = registered_server(
+            task_context(&[TASK_GET_TOOL], now + 3_600),
+            store.clone(),
+            now,
+        )
+        .await
+        .expect("task context matches a registered task");
 
         let denied = server.report_progress(Parameters(valid_progress())).await;
         assert_eq!(denied.is_error, Some(true));

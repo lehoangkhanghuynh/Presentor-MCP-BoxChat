@@ -46,6 +46,7 @@ pub struct OutboundReply {
 
 #[derive(Clone, Debug)]
 pub struct ScopeExtensionSubmission {
+    pub tenant_id: String,
     pub task_id: String,
     pub agent_id: String,
     pub repository_id: String,
@@ -55,12 +56,19 @@ pub struct ScopeExtensionSubmission {
     pub reason: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct TenantNotification<T> {
+    pub tenant_id: String,
+    pub chat_id: i64,
+    pub request: T,
+}
+
 pub struct Orchestrator {
     config: BotConfig,
     store: TaskStore,
     sequence: AtomicU64,
     ba_agent: Option<Arc<dyn BaAgent>>,
-    ask_last_seen: Mutex<HashMap<i64, u64>>,
+    ask_last_seen: Mutex<HashMap<(String, i64), u64>>,
     runner: Option<Arc<CodexTaskRunner>>,
     github: Option<Arc<GitHubAdapter>>,
 }
@@ -98,54 +106,78 @@ impl Orchestrator {
         &self.config
     }
 
-    pub fn store(&self) -> &TaskStore {
-        &self.store
-    }
-
-    pub fn scope_extension_notification_chat(&self) -> i64 {
-        self.config.director_chat_id
-    }
-
     pub async fn pending_scope_extension_notifications(
         &self,
-    ) -> Result<Vec<ScopeExtensionRequestRecord>, StoreError> {
+    ) -> Result<Vec<TenantNotification<ScopeExtensionRequestRecord>>, StoreError> {
         let now_unix = current_unix_time().map_err(StoreError::Io)?;
-        self.store
-            .pending_scope_extension_notifications(now_unix)
-            .await
+        let mut notifications = Vec::new();
+        for tenant_id in self.config.tenant_ids() {
+            let store = self.store.for_tenant(tenant_id)?;
+            let Some(chat_id) = self.config.director_chat_for_tenant(tenant_id) else {
+                continue;
+            };
+            notifications.extend(
+                store
+                    .pending_scope_extension_notifications(now_unix)
+                    .await?
+                    .into_iter()
+                    .map(|request| TenantNotification {
+                        tenant_id: tenant_id.to_owned(),
+                        chat_id,
+                        request,
+                    }),
+            );
+        }
+        Ok(notifications)
     }
 
     pub async fn mark_scope_extension_notification_sent(
         &self,
+        tenant_id: &str,
         request_id: &str,
     ) -> Result<bool, StoreError> {
         let now_unix = current_unix_time().map_err(StoreError::Io)?;
         self.store
+            .for_tenant(tenant_id)?
             .mark_scope_extension_notification_sent(request_id, now_unix)
             .await
     }
 
     pub async fn pending_push_request_notifications(
         &self,
-    ) -> Result<Vec<PushRequestRecord>, StoreError> {
+    ) -> Result<Vec<TenantNotification<PushRequestRecord>>, StoreError> {
         let now_unix = current_unix_time().map_err(StoreError::Io)?;
-        self.store
-            .pending_push_request_notifications(now_unix)
-            .await
+        let mut notifications = Vec::new();
+        for tenant_id in self.config.tenant_ids() {
+            let store = self.store.for_tenant(tenant_id)?;
+            let Some(chat_id) = self.config.director_chat_for_tenant(tenant_id) else {
+                continue;
+            };
+            notifications.extend(
+                store
+                    .pending_push_request_notifications(now_unix)
+                    .await?
+                    .into_iter()
+                    .map(|request| TenantNotification {
+                        tenant_id: tenant_id.to_owned(),
+                        chat_id,
+                        request,
+                    }),
+            );
+        }
+        Ok(notifications)
     }
 
     pub async fn mark_push_request_notification_sent(
         &self,
+        tenant_id: &str,
         request_id: &str,
     ) -> Result<bool, StoreError> {
         let now_unix = current_unix_time().map_err(StoreError::Io)?;
         self.store
+            .for_tenant(tenant_id)?
             .mark_push_request_notification_sent(request_id, now_unix)
             .await
-    }
-
-    pub fn push_request_notification_chat(&self) -> i64 {
-        self.config.director_chat_id
     }
 
     pub fn format_push_request_prompt(request: &PushRequestRecord) -> String {
@@ -183,50 +215,57 @@ impl Orchestrator {
 
     pub async fn handle_message(&self, message: &IncomingTelegramMessage) -> Option<OutboundReply> {
         let now_unix = current_unix_time().unwrap_or(0);
+        let tenant_id = self.config.tenant_id_for_chat(message.chat_id);
         match BotGateway::authorize_and_parse(&self.config, message) {
             Ok(authorized) => Some(self.execute_command(authorized, now_unix).await),
             Err(GatewayError::UnauthorizedChat) => {
-                let _ = self
-                    .store
-                    .record_audit_event(NewAuditEvent {
-                        correlation_id: self.next_id("corr", now_unix),
-                        task_id: None,
-                        agent_id: None,
-                        actor_user_id: Some(message.sender_user_id),
-                        actor_role: None,
-                        chat_id: Some(message.chat_id),
-                        event_type: "gateway.denied".to_owned(),
-                        resource_id: None,
-                        outcome: "denied".to_owned(),
-                        detail: Some("Chat is not in the allowlist".to_owned()),
-                        created_at_unix: now_unix,
-                    })
-                    .await;
+                if let Some(tenant_id) = tenant_id
+                    && let Ok(store) = self.store.for_tenant(tenant_id)
+                {
+                    let _ = store
+                        .record_audit_event(NewAuditEvent {
+                            correlation_id: self.next_id("corr", now_unix),
+                            task_id: None,
+                            agent_id: None,
+                            actor_user_id: Some(message.sender_user_id),
+                            actor_role: None,
+                            chat_id: Some(message.chat_id),
+                            event_type: "gateway.denied".to_owned(),
+                            resource_id: None,
+                            outcome: "denied".to_owned(),
+                            detail: Some("Chat is not in the allowlist".to_owned()),
+                            created_at_unix: now_unix,
+                        })
+                        .await;
+                }
                 None
             }
             Err(GatewayError::NotACommand) => None,
             Err(
                 error @ (GatewayError::UnauthorizedUser | GatewayError::InsufficientRole { .. }),
             ) => {
-                let _ = self
-                    .store
-                    .record_audit_event(NewAuditEvent {
-                        correlation_id: self.next_id("corr", now_unix),
-                        task_id: None,
-                        agent_id: None,
-                        actor_user_id: Some(message.sender_user_id),
-                        actor_role: self
-                            .config
-                            .role_label(message.chat_id, message.sender_user_id)
-                            .map(str::to_owned),
-                        chat_id: Some(message.chat_id),
-                        event_type: "gateway.denied".to_owned(),
-                        resource_id: None,
-                        outcome: "denied".to_owned(),
-                        detail: Some(error.to_string()),
-                        created_at_unix: now_unix,
-                    })
-                    .await;
+                if let Some(tenant_id) = tenant_id
+                    && let Ok(store) = self.store.for_tenant(tenant_id)
+                {
+                    let _ = store
+                        .record_audit_event(NewAuditEvent {
+                            correlation_id: self.next_id("corr", now_unix),
+                            task_id: None,
+                            agent_id: None,
+                            actor_user_id: Some(message.sender_user_id),
+                            actor_role: self
+                                .config
+                                .role_label(message.chat_id, message.sender_user_id)
+                                .map(str::to_owned),
+                            chat_id: Some(message.chat_id),
+                            event_type: "gateway.denied".to_owned(),
+                            resource_id: None,
+                            outcome: "denied".to_owned(),
+                            detail: Some(error.to_string()),
+                            created_at_unix: now_unix,
+                        })
+                        .await;
+                }
                 Some(OutboundReply {
                     chat_id: message.chat_id,
                     reply_to_message_id: Some(message.message_id),
@@ -276,6 +315,8 @@ impl Orchestrator {
         let expires_at_unix = now_unix.saturating_add(self.config.scope_request_ttl_seconds);
 
         self.store
+            .for_tenant(&submission.tenant_id)
+            .map_err(OrchestratorError::Store)?
             .create_scope_extension_request(
                 NewScopeExtensionRequest {
                     request_id,
@@ -340,6 +381,17 @@ impl Orchestrator {
     }
 
     async fn execute_command(&self, authorized: AuthorizedCommand, now_unix: u64) -> OutboundReply {
+        let tenant_id = authorized.tenant_id.clone();
+        let store = match self.store.for_tenant(&tenant_id) {
+            Ok(store) => store,
+            Err(error) => {
+                return OutboundReply {
+                    chat_id: authorized.chat_id,
+                    reply_to_message_id: Some(authorized.message_id),
+                    text: format!("Could not select the tenant store: {error}"),
+                };
+            }
+        };
         let reply_text = match authorized.command {
             BotCommand::Help => self.format_help(authorized.actor_role),
             BotCommand::CreateTask {
@@ -348,6 +400,8 @@ impl Orchestrator {
                 description,
             } => {
                 self.handle_create_task(
+                    &store,
+                    &tenant_id,
                     authorized.chat_id,
                     authorized.actor_user_id,
                     project_id,
@@ -363,6 +417,8 @@ impl Orchestrator {
                 goal,
             } => {
                 self.handle_create_project(
+                    &store,
+                    &tenant_id,
                     authorized.chat_id,
                     authorized.actor_user_id,
                     repository_id,
@@ -373,7 +429,7 @@ impl Orchestrator {
                 .await
             }
             BotCommand::ProjectStatus { project_id } => {
-                self.handle_project_status(&project_id).await
+                self.handle_project_status(&store, &project_id).await
             }
             BotCommand::PushDecision {
                 request_id,
@@ -381,6 +437,7 @@ impl Orchestrator {
                 reason,
             } => {
                 self.handle_push_decision(
+                    &store,
                     authorized.chat_id,
                     authorized.actor_user_id,
                     &request_id,
@@ -390,10 +447,12 @@ impl Orchestrator {
                 )
                 .await
             }
-            BotCommand::Status { task_id } => self.handle_status(task_id).await,
-            BotCommand::Report { task_id } => self.handle_report(task_id).await,
+            BotCommand::Status { task_id } => self.handle_status(&store, task_id).await,
+            BotCommand::Report { task_id } => self.handle_report(&store, task_id).await,
             BotCommand::Ask { question } => {
                 self.handle_ask(
+                    &store,
+                    &tenant_id,
                     authorized.chat_id,
                     authorized.actor_user_id,
                     authorized.actor_role,
@@ -404,6 +463,7 @@ impl Orchestrator {
             }
             BotCommand::Cancel { task_id } => {
                 self.handle_cancel(
+                    &store,
                     authorized.chat_id,
                     authorized.actor_user_id,
                     authorized.actor_role,
@@ -414,6 +474,7 @@ impl Orchestrator {
             }
             BotCommand::Approve { request_id, tools } => {
                 self.handle_approve(
+                    &store,
                     authorized.chat_id,
                     authorized.actor_user_id,
                     &request_id,
@@ -424,6 +485,7 @@ impl Orchestrator {
             }
             BotCommand::Reject { request_id, reason } => {
                 self.handle_reject(
+                    &store,
                     authorized.chat_id,
                     authorized.actor_user_id,
                     &request_id,
@@ -459,8 +521,11 @@ impl Orchestrator {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_create_task(
         &self,
+        store: &TaskStore,
+        tenant_id: &str,
         chat_id: i64,
         actor_user_id: i64,
         project_id: Option<String>,
@@ -469,7 +534,7 @@ impl Orchestrator {
         now_unix: u64,
     ) -> String {
         let project = match project_id.as_deref() {
-            Some(project_id) => match self.store.project_snapshot(project_id).await {
+            Some(project_id) => match store.project_snapshot(project_id).await {
                 Ok(Some(project)) => Some(project),
                 Ok(None) => return format!("Project '{project_id}' was not found."),
                 Err(error) => return format!("Could not read project: {error}"),
@@ -478,18 +543,32 @@ impl Orchestrator {
         };
         let repository_id = repository_id
             .or_else(|| project.as_ref().map(|p| p.project.repository_id.clone()))
-            .unwrap_or_else(|| self.config.default_repository_id.clone());
+            .unwrap_or_else(|| {
+                self.config
+                    .default_repository_for_tenant(tenant_id)
+                    .unwrap_or_default()
+                    .to_owned()
+            });
         if let Some(project) = &project
             && project.project.repository_id != repository_id
         {
             return "Task rejected: repository must match the project's repository.".to_owned();
         }
-        if !self.config.is_repository_allowed(&repository_id) {
+        if !self
+            .config
+            .is_repository_allowed_for_tenant(tenant_id, &repository_id)
+        {
             return format!(
                 "Task rejected: repository '{repository_id}' is not in allowed_repositories."
             );
         }
-        if self.runner.is_some() && repository_id != self.config.default_repository_id {
+        if self.runner.is_some()
+            && repository_id
+                != self
+                    .config
+                    .default_repository_for_tenant(tenant_id)
+                    .unwrap_or_default()
+        {
             return "Task rejected: the configured agent runner maps only the default repository to a local checkout.".to_owned();
         }
 
@@ -513,8 +592,7 @@ impl Orchestrator {
             "Leave task ready_for_review with validation summary and remaining risks.".to_owned(),
         ];
 
-        let summary = match self
-            .store
+        let summary = match store
             .create_orchestrated_task(
                 NewOrchestratedTask {
                     task_id: task_id.clone(),
@@ -544,6 +622,7 @@ impl Orchestrator {
         let context_note = if let Some(dir) = &self.config.context_output_dir {
             let context = TaskContext {
                 schema_version: 1,
+                tenant_id: tenant_id.to_owned(),
                 task_id: summary.task.task_id.clone(),
                 agent_id: summary.task.agent_id.clone(),
                 status: TaskStatus::Assigned,
@@ -596,8 +675,11 @@ impl Orchestrator {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_create_project(
         &self,
+        store: &TaskStore,
+        tenant_id: &str,
         chat_id: i64,
         actor_user_id: i64,
         repository_id: Option<String>,
@@ -605,14 +687,27 @@ impl Orchestrator {
         goal: String,
         now_unix: u64,
     ) -> String {
-        let repository_id =
-            repository_id.unwrap_or_else(|| self.config.default_repository_id.clone());
-        if !self.config.is_repository_allowed(&repository_id) {
+        let repository_id = repository_id.unwrap_or_else(|| {
+            self.config
+                .default_repository_for_tenant(tenant_id)
+                .unwrap_or_default()
+                .to_owned()
+        });
+        if !self
+            .config
+            .is_repository_allowed_for_tenant(tenant_id, &repository_id)
+        {
             return format!(
                 "Project rejected: repository '{repository_id}' is not in allowed_repositories."
             );
         }
-        if self.runner.is_some() && repository_id != self.config.default_repository_id {
+        if self.runner.is_some()
+            && repository_id
+                != self
+                    .config
+                    .default_repository_for_tenant(tenant_id)
+                    .unwrap_or_default()
+        {
             return "Project rejected: the configured agent runner maps only the default repository to a local checkout.".to_owned();
         }
         let project_id = self.next_id("project", now_unix);
@@ -621,8 +716,7 @@ impl Orchestrator {
             .role_label(chat_id, actor_user_id)
             .unwrap_or("unknown")
             .to_owned();
-        match self
-            .store
+        match store
             .create_project(
                 NewProject {
                     project_id: project_id.clone(),
@@ -648,6 +742,7 @@ impl Orchestrator {
     #[allow(clippy::too_many_arguments)]
     async fn handle_push_decision(
         &self,
+        store: &TaskStore,
         chat_id: i64,
         actor_user_id: i64,
         request_id: &str,
@@ -658,8 +753,7 @@ impl Orchestrator {
         if !self.config.is_director(chat_id, actor_user_id) {
             return "Push approval denied: only the configured director in the director group may decide this request.".to_owned();
         }
-        let request = match self
-            .store
+        let request = match store
             .decide_push_request(PushRequestDecision {
                 request_id: request_id.to_owned(),
                 approve,
@@ -732,8 +826,7 @@ impl Orchestrator {
                 );
             }
         };
-        if let Err(error) = self
-            .store
+        if let Err(error) = store
             .complete_push_request(&request.request_id, &pull_request_url, now_unix)
             .await
         {
@@ -746,8 +839,8 @@ impl Orchestrator {
         )
     }
 
-    async fn handle_project_status(&self, project_id: &str) -> String {
-        let snapshot = match self.store.project_snapshot(project_id).await {
+    async fn handle_project_status(&self, store: &TaskStore, project_id: &str) -> String {
+        let snapshot = match store.project_snapshot(project_id).await {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => return format!("Project '{project_id}' was not found."),
             Err(error) => return format!("Could not read project status: {error}"),
@@ -807,14 +900,14 @@ impl Orchestrator {
         lines.join("\n")
     }
 
-    async fn handle_status(&self, task_id: Option<String>) -> String {
+    async fn handle_status(&self, store: &TaskStore, task_id: Option<String>) -> String {
         match task_id {
-            Some(task_id) => match self.store.get_task_for_orchestrator(&task_id).await {
+            Some(task_id) => match store.get_task_for_orchestrator(&task_id).await {
                 Ok(Some(summary)) => format_task_status(&summary),
                 Ok(None) => format!("Task '{task_id}' was not found."),
                 Err(error) => format!("Could not read task status: {error}"),
             },
-            None => match self.store.list_tasks_for_orchestrator(10).await {
+            None => match store.list_tasks_for_orchestrator(10).await {
                 Ok(tasks) if tasks.is_empty() => "No tasks recorded yet.".to_owned(),
                 Ok(tasks) => {
                     let mut lines = vec![format!("Tasks (showing {}):", tasks.len())];
@@ -836,14 +929,14 @@ impl Orchestrator {
         }
     }
 
-    async fn handle_report(&self, task_id: Option<String>) -> String {
+    async fn handle_report(&self, store: &TaskStore, task_id: Option<String>) -> String {
         let summary = match task_id {
-            Some(task_id) => match self.store.get_task_for_orchestrator(&task_id).await {
+            Some(task_id) => match store.get_task_for_orchestrator(&task_id).await {
                 Ok(Some(summary)) => summary,
                 Ok(None) => return format!("Task '{task_id}' was not found."),
                 Err(error) => return format!("Could not load task report: {error}"),
             },
-            None => match self.store.list_tasks_for_orchestrator(1).await {
+            None => match store.list_tasks_for_orchestrator(1).await {
                 Ok(mut tasks) => match tasks.pop() {
                     Some(summary) => summary,
                     None => return "No tasks recorded yet.".to_owned(),
@@ -891,6 +984,7 @@ impl Orchestrator {
 
     async fn handle_cancel(
         &self,
+        store: &TaskStore,
         chat_id: i64,
         actor_user_id: i64,
         actor_role: &str,
@@ -898,8 +992,7 @@ impl Orchestrator {
         now_unix: u64,
     ) -> String {
         let correlation_id = self.next_id("corr", now_unix);
-        match self
-            .store
+        match store
             .cancel_task(
                 task_id,
                 actor_user_id,
@@ -932,6 +1025,7 @@ impl Orchestrator {
 
     async fn handle_approve(
         &self,
+        store: &TaskStore,
         chat_id: i64,
         actor_user_id: i64,
         request_id: &str,
@@ -944,8 +1038,7 @@ impl Orchestrator {
         }
         let grant_id = self.next_id("grant", now_unix);
         let correlation_id = self.next_id("corr", now_unix);
-        match self
-            .store
+        match store
             .approve_scope_extension(
                 request_id,
                 &grant_id,
@@ -981,6 +1074,7 @@ impl Orchestrator {
 
     async fn handle_reject(
         &self,
+        store: &TaskStore,
         chat_id: i64,
         actor_user_id: i64,
         request_id: &str,
@@ -992,8 +1086,7 @@ impl Orchestrator {
                 .to_owned();
         }
         let correlation_id = self.next_id("corr", now_unix);
-        match self
-            .store
+        match store
             .reject_scope_extension(
                 request_id,
                 reason,
@@ -1012,8 +1105,11 @@ impl Orchestrator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_ask(
         &self,
+        store: &TaskStore,
+        tenant_id: &str,
         chat_id: i64,
         actor_user_id: i64,
         actor_role: &str,
@@ -1025,9 +1121,10 @@ impl Orchestrator {
                 .to_owned();
         };
 
-        if let Some(wait_seconds) = self.check_and_record_ask_cooldown(actor_user_id, now_unix) {
-            let _ = self
-                .store
+        if let Some(wait_seconds) =
+            self.check_and_record_ask_cooldown(tenant_id, actor_user_id, now_unix)
+        {
+            let _ = store
                 .record_audit_event(NewAuditEvent {
                     correlation_id: self.next_id("corr", now_unix),
                     task_id: None,
@@ -1047,17 +1144,20 @@ impl Orchestrator {
             );
         }
 
-        let repo_snapshot = self.config.repo_root.as_deref().and_then(|root| {
-            match build_repo_snapshot(root, &question) {
+        let repo_snapshot = self
+            .config
+            .default_repository_for_tenant(tenant_id)
+            .filter(|repository_id| *repository_id == self.config.default_repository_id)
+            .and(self.config.repo_root.as_deref())
+            .and_then(|root| match build_repo_snapshot(root, &question) {
                 Ok(snapshot) => Some(snapshot),
                 Err(error) => {
                     eprintln!("Could not read repo_root for BA Agent: {error}");
                     None
                 }
-            }
-        });
+            });
 
-        let task_summaries = match self.store.list_tasks_for_orchestrator(15).await {
+        let task_summaries = match store.list_tasks_for_orchestrator(15).await {
             Ok(tasks) => tasks
                 .into_iter()
                 .map(|summary| {
@@ -1084,15 +1184,18 @@ impl Orchestrator {
 
         let request = BaExplainRequest {
             question,
-            repository_id: self.config.default_repository_id.clone(),
+            repository_id: self
+                .config
+                .default_repository_for_tenant(tenant_id)
+                .unwrap_or_default()
+                .to_owned(),
             task_summaries,
             repo_snapshot,
         };
 
         match ba_agent.explain(request).await {
             Ok(answer) => {
-                let _ = self
-                    .store
+                let _ = store
                     .record_audit_event(NewAuditEvent {
                         correlation_id: self.next_id("corr", now_unix),
                         task_id: None,
@@ -1101,7 +1204,10 @@ impl Orchestrator {
                         actor_role: Some(actor_role.to_owned()),
                         chat_id: Some(chat_id),
                         event_type: "ba_agent.answered".to_owned(),
-                        resource_id: Some(self.config.default_repository_id.clone()),
+                        resource_id: self
+                            .config
+                            .default_repository_for_tenant(tenant_id)
+                            .map(str::to_owned),
                         outcome: "succeeded".to_owned(),
                         detail: None,
                         created_at_unix: now_unix,
@@ -1111,8 +1217,7 @@ impl Orchestrator {
             }
             Err(error) => {
                 eprintln!("BA Agent request failed: {error}");
-                let _ = self
-                    .store
+                let _ = store
                     .record_audit_event(NewAuditEvent {
                         correlation_id: self.next_id("corr", now_unix),
                         task_id: None,
@@ -1121,7 +1226,10 @@ impl Orchestrator {
                         actor_role: Some(actor_role.to_owned()),
                         chat_id: Some(chat_id),
                         event_type: "ba_agent.failed".to_owned(),
-                        resource_id: Some(self.config.default_repository_id.clone()),
+                        resource_id: self
+                            .config
+                            .default_repository_for_tenant(tenant_id)
+                            .map(str::to_owned),
                         outcome: "failed".to_owned(),
                         detail: Some(error.to_string()),
                         created_at_unix: now_unix,
@@ -1132,13 +1240,19 @@ impl Orchestrator {
         }
     }
 
-    fn check_and_record_ask_cooldown(&self, user_id: i64, now_unix: u64) -> Option<u64> {
+    fn check_and_record_ask_cooldown(
+        &self,
+        tenant_id: &str,
+        user_id: i64,
+        now_unix: u64,
+    ) -> Option<u64> {
         let cooldown = self.config.ask_cooldown_seconds;
         if cooldown == 0 {
             return None;
         }
         let mut guard = self.ask_last_seen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&last) = guard.get(&user_id) {
+        let key = (tenant_id.to_owned(), user_id);
+        if let Some(&last) = guard.get(&key) {
             let elapsed = now_unix.saturating_sub(last);
             if elapsed < cooldown {
                 return Some(cooldown - elapsed);
@@ -1147,7 +1261,7 @@ impl Orchestrator {
         if guard.len() >= MAX_RATE_LIMIT_ENTRIES {
             guard.retain(|_, &mut ts| now_unix.saturating_sub(ts) < cooldown);
         }
-        guard.insert(user_id, now_unix);
+        guard.insert(key, now_unix);
         None
     }
 
@@ -1247,6 +1361,7 @@ mod tests {
     fn test_config() -> BotConfig {
         BotConfig {
             schema_version: 1,
+            tenants: Vec::new(),
             allowed_chat_ids: vec![-1001, -1002],
             community_chat_ids: vec![-1003],
             director_chat_id: -1001,
@@ -1336,6 +1451,7 @@ mod tests {
 
         let req = orchestrator
             .submit_scope_extension_request(ScopeExtensionSubmission {
+                tenant_id: "default".to_owned(),
                 task_id: task_id.clone(),
                 agent_id: "agent-1".to_owned(),
                 repository_id: "company/app".to_owned(),
@@ -1402,6 +1518,7 @@ mod tests {
 
         let invalid_req = orchestrator
             .submit_scope_extension_request(ScopeExtensionSubmission {
+                tenant_id: "default".to_owned(),
                 task_id: "task-none".to_owned(),
                 agent_id: "agent-1".to_owned(),
                 repository_id: "company/app".to_owned(),

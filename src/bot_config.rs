@@ -45,6 +45,10 @@ fn default_ask_cooldown_seconds() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct BotConfig {
     pub schema_version: u32,
+    /// Additional tenant policies. Legacy top-level access and repository
+    /// settings continue to define the built-in `default` tenant.
+    #[serde(default)]
+    pub tenants: Vec<TenantConfig>,
     pub allowed_chat_ids: Vec<i64>,
     #[serde(default)]
     pub community_chat_ids: Vec<i64>,
@@ -76,6 +80,26 @@ pub struct BotConfig {
     pub gemini_model: String,
     #[serde(default = "default_ask_cooldown_seconds")]
     pub ask_cooldown_seconds: u64,
+}
+
+/// Tenant identity and access policy selected from the authenticated Telegram
+/// chat ID. Tenant IDs are never accepted from command text or agent input.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TenantConfig {
+    pub tenant_id: String,
+    pub allowed_chat_ids: Vec<i64>,
+    #[serde(default)]
+    pub community_chat_ids: Vec<i64>,
+    pub director_chat_id: i64,
+    pub director_user_id: i64,
+    #[serde(default)]
+    pub approver_user_ids: Vec<i64>,
+    pub requester_user_ids: Vec<i64>,
+    #[serde(default)]
+    pub viewer_user_ids: Vec<i64>,
+    pub default_repository_id: String,
+    pub allowed_repositories: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -175,6 +199,13 @@ impl BotConfig {
             {
                 return Err(BotConfigError::InvalidRunnerConfig);
             }
+            if self
+                .tenants
+                .iter()
+                .any(|tenant| tenant.default_repository_id != self.default_repository_id)
+            {
+                return Err(BotConfigError::RunnerTenantRepositoryMismatch);
+            }
         }
 
         if self.default_allowed_tools.is_empty() {
@@ -208,26 +239,122 @@ impl BotConfig {
             return Err(BotConfigError::InvalidTtl("ask_cooldown_seconds"));
         }
 
+        let mut tenant_ids = std::collections::HashSet::new();
+        let mut chat_ids = self
+            .allowed_chat_ids
+            .iter()
+            .chain(&self.community_chat_ids)
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        for tenant in &self.tenants {
+            validate_tenant_config(tenant)?;
+            if !tenant_ids.insert(&tenant.tenant_id) || tenant.tenant_id == "default" {
+                return Err(BotConfigError::DuplicateTenant);
+            }
+            for chat_id in tenant
+                .allowed_chat_ids
+                .iter()
+                .chain(&tenant.community_chat_ids)
+            {
+                if !chat_ids.insert(*chat_id) {
+                    return Err(BotConfigError::DuplicateTenantChat);
+                }
+            }
+        }
+
         Ok(())
     }
 
+    pub fn tenant_id_for_chat(&self, chat_id: i64) -> Option<&str> {
+        self.tenant_config_for_chat(chat_id)
+            .map(|tenant| tenant.tenant_id.as_str())
+            .or_else(|| self.is_legacy_chat_allowed(chat_id).then_some("default"))
+    }
+
+    pub fn tenant_ids(&self) -> Vec<&str> {
+        std::iter::once("default")
+            .chain(self.tenants.iter().map(|tenant| tenant.tenant_id.as_str()))
+            .collect()
+    }
+
+    pub fn director_chat_for_tenant(&self, tenant_id: &str) -> Option<i64> {
+        if tenant_id == "default" {
+            Some(self.director_chat_id)
+        } else {
+            self.tenants
+                .iter()
+                .find(|tenant| tenant.tenant_id == tenant_id)
+                .map(|tenant| tenant.director_chat_id)
+        }
+    }
+
+    pub fn default_repository_for_tenant(&self, tenant_id: &str) -> Option<&str> {
+        if tenant_id == "default" {
+            Some(self.default_repository_id.as_str())
+        } else {
+            self.tenants
+                .iter()
+                .find(|tenant| tenant.tenant_id == tenant_id)
+                .map(|tenant| tenant.default_repository_id.as_str())
+        }
+    }
+
+    pub fn is_repository_allowed_for_tenant(&self, tenant_id: &str, repository_id: &str) -> bool {
+        if tenant_id == "default" {
+            self.is_repository_allowed(repository_id)
+        } else {
+            self.tenants.iter().any(|tenant| {
+                tenant.tenant_id == tenant_id
+                    && tenant
+                        .allowed_repositories
+                        .iter()
+                        .any(|repo| repo == repository_id)
+            })
+        }
+    }
+
     pub fn is_chat_allowed(&self, chat_id: i64) -> bool {
-        self.allowed_chat_ids.contains(&chat_id) || self.community_chat_ids.contains(&chat_id)
+        self.is_legacy_chat_allowed(chat_id)
+            || self.tenants.iter().any(|tenant| {
+                tenant.allowed_chat_ids.contains(&chat_id)
+                    || tenant.community_chat_ids.contains(&chat_id)
+            })
     }
 
     pub fn is_community_chat(&self, chat_id: i64) -> bool {
         self.community_chat_ids.contains(&chat_id)
+            || self
+                .tenants
+                .iter()
+                .any(|tenant| tenant.community_chat_ids.contains(&chat_id))
     }
 
     pub fn is_director(&self, chat_id: i64, user_id: i64) -> bool {
-        chat_id == self.director_chat_id && user_id == self.director_user_id
+        (chat_id == self.director_chat_id && user_id == self.director_user_id)
+            || self.tenants.iter().any(|tenant| {
+                chat_id == tenant.director_chat_id && user_id == tenant.director_user_id
+            })
     }
 
     pub fn can_create_or_cancel_task(&self, chat_id: i64, user_id: i64) -> bool {
+        if let Some(tenant) = self.tenant_config_for_chat(chat_id) {
+            return tenant.allowed_chat_ids.contains(&chat_id)
+                && tenant.requester_user_ids.contains(&user_id);
+        }
         self.allowed_chat_ids.contains(&chat_id) && self.requester_user_ids.contains(&user_id)
     }
 
     pub fn can_read_tasks(&self, chat_id: i64, user_id: i64) -> bool {
+        if let Some(tenant) = self.tenant_config_for_chat(chat_id) {
+            if tenant.community_chat_ids.contains(&chat_id) {
+                return user_id > 0;
+            }
+            return tenant.allowed_chat_ids.contains(&chat_id)
+                && (tenant.director_user_id == user_id
+                    || tenant.approver_user_ids.contains(&user_id)
+                    || tenant.requester_user_ids.contains(&user_id)
+                    || tenant.viewer_user_ids.contains(&user_id));
+        }
         if self.is_community_chat(chat_id) && user_id > 0 {
             return true;
         }
@@ -246,6 +373,23 @@ impl BotConfig {
         }
         if self.is_director(chat_id, user_id) {
             return Some("director");
+        }
+        if let Some(tenant) = self.tenant_config_for_chat(chat_id) {
+            if tenant.allowed_chat_ids.contains(&chat_id) {
+                if tenant.requester_user_ids.contains(&user_id) {
+                    return Some("requester");
+                }
+                if tenant.approver_user_ids.contains(&user_id) {
+                    return Some("approver");
+                }
+                if tenant.viewer_user_ids.contains(&user_id) || user_id == tenant.director_user_id {
+                    return Some("viewer");
+                }
+            }
+            return tenant
+                .community_chat_ids
+                .contains(&chat_id)
+                .then_some("community_viewer");
         }
         if self.allowed_chat_ids.contains(&chat_id) {
             if self.requester_user_ids.contains(&user_id) {
@@ -269,6 +413,71 @@ impl BotConfig {
             .iter()
             .any(|repo| repo == repository_id)
     }
+
+    fn is_legacy_chat_allowed(&self, chat_id: i64) -> bool {
+        self.allowed_chat_ids.contains(&chat_id) || self.community_chat_ids.contains(&chat_id)
+    }
+
+    fn tenant_config_for_chat(&self, chat_id: i64) -> Option<&TenantConfig> {
+        self.tenants.iter().find(|tenant| {
+            tenant.allowed_chat_ids.contains(&chat_id)
+                || tenant.community_chat_ids.contains(&chat_id)
+        })
+    }
+}
+
+fn validate_tenant_config(tenant: &TenantConfig) -> Result<(), BotConfigError> {
+    if tenant.tenant_id.is_empty()
+        || tenant.tenant_id == "default"
+        || tenant.tenant_id.len() > 64
+        || !tenant
+            .tenant_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err(BotConfigError::InvalidIdentifier("tenant_id"));
+    }
+    if tenant.allowed_chat_ids.is_empty()
+        || tenant.allowed_chat_ids.contains(&0)
+        || tenant.community_chat_ids.contains(&0)
+    {
+        return Err(BotConfigError::InvalidAllowlist("tenant chat IDs"));
+    }
+    if tenant.director_user_id <= 0
+        || tenant.director_chat_id == 0
+        || !tenant.allowed_chat_ids.contains(&tenant.director_chat_id)
+    {
+        return Err(BotConfigError::InvalidDirectorChat);
+    }
+    if tenant.requester_user_ids.is_empty()
+        || tenant
+            .requester_user_ids
+            .iter()
+            .any(|&user_id| user_id <= 0)
+        || tenant.approver_user_ids.iter().any(|&user_id| user_id <= 0)
+        || tenant.viewer_user_ids.iter().any(|&user_id| user_id <= 0)
+    {
+        return Err(BotConfigError::InvalidAllowlist("tenant user IDs"));
+    }
+    validate_identifier(
+        "tenant default_repository_id",
+        &tenant.default_repository_id,
+    )?;
+    if tenant.allowed_repositories.is_empty() {
+        return Err(BotConfigError::InvalidAllowlist(
+            "tenant allowed_repositories",
+        ));
+    }
+    for repository in &tenant.allowed_repositories {
+        validate_identifier("tenant allowed_repositories", repository)?;
+    }
+    if !tenant
+        .allowed_repositories
+        .contains(&tenant.default_repository_id)
+    {
+        return Err(BotConfigError::DefaultRepositoryNotAllowed);
+    }
+    Ok(())
 }
 
 fn validate_identifier(field: &'static str, value: &str) -> Result<(), BotConfigError> {
@@ -290,6 +499,9 @@ pub enum BotConfigError {
     RunnerNeedsRepoRoot,
     RunnerNeedsContextDir,
     InvalidRunnerConfig,
+    RunnerTenantRepositoryMismatch,
+    DuplicateTenant,
+    DuplicateTenantChat,
 }
 
 impl std::fmt::Display for BotConfigError {
@@ -330,6 +542,11 @@ impl std::fmt::Display for BotConfigError {
                     "agent_runner executable, workspace_root, concurrency, and configured Graphify values are invalid",
                 )
             }
+            Self::RunnerTenantRepositoryMismatch => formatter.write_str(
+                "the current single-repository runner requires each tenant to use default_repository_id",
+            ),
+            Self::DuplicateTenant => formatter.write_str("tenant IDs must be unique"),
+            Self::DuplicateTenantChat => formatter.write_str("a Telegram chat may belong to only one tenant"),
         }
     }
 }
@@ -343,6 +560,7 @@ mod tests {
     fn sample_config() -> BotConfig {
         BotConfig {
             schema_version: 1,
+            tenants: Vec::new(),
             allowed_chat_ids: vec![-1001234567890],
             community_chat_ids: vec![],
             director_chat_id: -1001234567890,

@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "tenants": [],
   "allowed_chat_ids": [-1001234567890],
   "community_chat_ids": [],
   "director_chat_id": -1001234567890,
