@@ -15,6 +15,7 @@ pub const DEFAULT_ASK_COOLDOWN_SECONDS: u64 = 20;
 const MAX_TASK_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_SCOPE_REQUEST_TTL_SECONDS: u64 = 24 * 60 * 60;
 const MAX_ASK_COOLDOWN_SECONDS: u64 = 3_600;
+const MAX_CONCURRENT_TASKS: usize = 4;
 
 fn default_task_ttl_seconds() -> u64 {
     DEFAULT_TASK_TTL_SECONDS
@@ -83,6 +84,8 @@ pub struct CodexRunnerConfig {
     #[serde(default = "default_codex_executable")]
     pub executable: PathBuf,
     pub workspace_root: PathBuf,
+    #[serde(default = "default_max_concurrent_tasks")]
+    pub max_concurrent_tasks: usize,
     #[serde(default)]
     pub graphify_mcp: Option<GraphifyMcpConfig>,
 }
@@ -97,6 +100,10 @@ pub struct GraphifyMcpConfig {
 
 fn default_codex_executable() -> PathBuf {
     PathBuf::from("codex")
+}
+
+fn default_max_concurrent_tasks() -> usize {
+    2
 }
 
 impl BotConfig {
@@ -159,6 +166,8 @@ impl BotConfig {
             }
             if runner.executable.as_os_str().is_empty()
                 || runner.workspace_root.as_os_str().is_empty()
+                || runner.max_concurrent_tasks == 0
+                || runner.max_concurrent_tasks > MAX_CONCURRENT_TASKS
                 || runner.graphify_mcp.as_ref().is_some_and(|graphify| {
                     graphify.executable.as_os_str().is_empty()
                         || graphify.graph_path.as_os_str().is_empty()
@@ -318,7 +327,7 @@ impl std::fmt::Display for BotConfigError {
             }
             Self::InvalidRunnerConfig => {
                 formatter.write_str(
-                    "agent_runner executable, workspace_root, and configured Graphify values must not be empty",
+                    "agent_runner executable, workspace_root, concurrency, and configured Graphify values are invalid",
                 )
             }
         }

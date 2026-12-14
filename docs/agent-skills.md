@@ -35,6 +35,7 @@ Add the following optional section to `agent_runner` in `bot-config.json`:
 {
   "executable": "codex",
   "workspace_root": "run/worktrees",
+  "max_concurrent_tasks": 2,
   "graphify_mcp": {
     "executable": "graphify-mcp",
     "graph_path": "graphify-out/graph.json"

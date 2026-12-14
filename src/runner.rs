@@ -59,6 +59,7 @@ impl CodexTaskRunner {
             std::env::consts::EXE_SUFFIX
         ));
         let graphify_mcp = runner_config.graphify_mcp.clone();
+        let max_concurrent_tasks = runner_config.max_concurrent_tasks;
 
         Ok(Self {
             config: runner_config,
@@ -69,7 +70,7 @@ impl CodexTaskRunner {
             mcp_server_executable,
             graphify_mcp,
             store,
-            concurrency: Arc::new(Semaphore::new(1)),
+            concurrency: Arc::new(Semaphore::new(max_concurrent_tasks)),
             cancellations: Mutex::new(HashMap::new()),
         })
     }

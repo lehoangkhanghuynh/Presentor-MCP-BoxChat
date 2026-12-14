@@ -111,8 +111,9 @@ orchestrator writes (when `context_output_dir` is configured).
 - **Agent runner (optional):** When configured, run Codex in one task-specific
   Git worktree and connect the task-scoped MCP server. Ponytail guidance is
   included in each run. An optional local Graphify MCP server can provide
-  repository graph context. It supports the default repository mapping and runs
-  one job at a time.
+  repository graph context. It supports the default repository mapping and
+  runs up to `max_concurrent_tasks` jobs in parallel (default 2, maximum 4).
+  Every task has its own branch and worktree.
 - **MCP servers:** Expose narrowly scoped tools. Each agent receives only the
   tools and permissions needed for its task. These are components designed for
   this system, not MCP servers borrowed from another project.
@@ -380,7 +381,7 @@ Main `bot-config.json` fields (unknown fields are rejected):
 | `scope_request_ttl_seconds` | How long a pending request stays open (default 3,600; maximum 86,400). |
 | `context_output_dir` | Where per-task context files are written. |
 | `repo_root` | Local checkout for `/ask`; when `agent_runner` is set, it also maps to `default_repository_id`. |
-| `agent_runner` | Optional Codex CLI path and workspace root. Requires Codex CLI, Git, and the MCP server binary beside the orchestrator. |
+| `agent_runner` | Optional Codex CLI, workspace root, and bounded concurrency (1–4; default 2). Requires Codex CLI, Git, and the MCP server binary beside the orchestrator. |
 | `gemini_model`, `ask_cooldown_seconds` | BA Agent model and per-user cooldown (default 20; maximum 3,600). |
 
 To enable the runner, add this optional object to `bot-config.json`:
@@ -389,7 +390,8 @@ To enable the runner, add this optional object to `bot-config.json`:
 {
   "agent_runner": {
     "executable": "codex",
-    "workspace_root": "run/workspaces"
+    "workspace_root": "run/workspaces",
+    "max_concurrent_tasks": 2
   }
 }
 ```
@@ -397,8 +399,12 @@ To enable the runner, add this optional object to `bot-config.json`:
 The configured `repo_root` must be a Git checkout for `default_repository_id`.
 Other allowlisted repository IDs cannot create tasks while this single-repo
 runner is enabled. The runner keeps worktrees after completion or cancellation
-for review and recovery; it runs one job at a time. A task left assigned when
-the orchestrator restarts is not automatically restarted yet.
+for review and recovery; concurrency is bounded from 1 to 4 tasks. Separate
+`/task` requests for the same repository can therefore be worked on in parallel
+on separate branches. The team must currently divide work manually; tasks have
+no parent project, dependency tracking, or automatic result integration yet. A
+task left assigned when the orchestrator restarts is not automatically
+restarted.
 
 Install and authenticate Codex CLI as the OS account that runs the orchestrator
 before enabling this setting. The runner starts `codex exec` with
@@ -449,11 +455,13 @@ does not impose a total volume quota.
 
 ## Next implementation milestones
 
-1. Add recovery for interrupted runner jobs and container-level isolation.
-2. Implement safe repository reads, change listing, and allowlisted checks
+1. Add project plans with parent/child work items, dependencies, agent roles,
+   and a consolidated project status so agents can be coordinated as a team.
+2. Add recovery for interrupted runner jobs and container-level isolation.
+3. Implement safe repository reads, change listing, and allowlisted checks
    (`repositories.read_file`, `repositories.list_changes`, `checks.run`,
    `checks.get_result`).
-3. Add the GitHub adapter for task branches and pull requests.
-4. Extend audit coverage to MCP tool calls, and add deployment, cancellation,
+4. Add the GitHub adapter for task branches and pull requests.
+5. Extend audit coverage to MCP tool calls, and add deployment, cancellation,
    failure, and security integration tests before enabling any additional write
    actions.

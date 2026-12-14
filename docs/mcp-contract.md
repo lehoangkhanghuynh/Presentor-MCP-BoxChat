@@ -49,7 +49,9 @@ Telegram Bot -> Orchestrator -> Agent Runner -> Project MCP Service
 - The **agent runner** (optional) creates one Git worktree per task and invokes
   Codex CLI with `workspace-write` sandboxing. Codex starts the task-scoped MCP
   process through its stdio MCP configuration. The runner maps only the default
-  repository ID to `repo_root` and allows one active job.
+  repository ID to `repo_root` and allows a configured 1–4 concurrent jobs
+  (default 2). Work is still manually divided into independent tasks; no
+  project-level dependencies or cross-agent coordination exist yet.
   This host runner is development-only because Codex shares the orchestrator's
   OS identity and may read files outside its writable worktree. Do not use it
   with sensitive task data until container or service-account isolation exists.
