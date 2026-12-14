@@ -44,7 +44,7 @@ Director / Authorized Telegram Group
           |
   GitHub/GitLab, issue tracker, CI, isolated worktrees
 ```
-
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/lehoangkhanghuynh/presentor-mcp-boxchat?utm_source=readme&utm_medium=badge)
 ### Responsibilities
 
 - **Telegram bot:** Accept commands from an allowlisted group and users, send
