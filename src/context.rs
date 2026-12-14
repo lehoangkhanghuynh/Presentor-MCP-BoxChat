@@ -8,6 +8,10 @@ pub(crate) const MAX_DESCRIPTION_LENGTH: usize = 5_000;
 const MAX_ACCEPTANCE_CRITERIA: usize = 50;
 const MAX_CRITERION_LENGTH: usize = 500;
 
+fn default_scope_request_ttl_seconds() -> u64 {
+    60 * 60
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TaskContext {
@@ -23,6 +27,8 @@ pub struct TaskContext {
     pub acceptance_criteria: Vec<String>,
     pub allowed_tools: Vec<String>,
     pub expires_at_unix: u64,
+    #[serde(default = "default_scope_request_ttl_seconds")]
+    pub scope_request_ttl_seconds: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -79,6 +85,9 @@ impl TaskContext {
         if self.allowed_tools.is_empty() {
             return Err(ContextValidationError::NoAllowedTools);
         }
+        if self.scope_request_ttl_seconds == 0 || self.scope_request_ttl_seconds > 24 * 60 * 60 {
+            return Err(ContextValidationError::InvalidScopeRequestTtl);
+        }
         for tool in &self.allowed_tools {
             validate_id("allowed tool", tool)?;
         }
@@ -133,6 +142,7 @@ pub enum ContextValidationError {
     TooManyAcceptanceCriteria,
     NoAllowedTools,
     SessionExpired,
+    InvalidScopeRequestTtl,
 }
 
 impl std::fmt::Display for ContextValidationError {
@@ -146,6 +156,9 @@ impl std::fmt::Display for ContextValidationError {
             Self::TooManyAcceptanceCriteria => formatter.write_str("too many acceptance criteria"),
             Self::NoAllowedTools => formatter.write_str("at least one tool must be allowed"),
             Self::SessionExpired => formatter.write_str("task-scoped session has expired"),
+            Self::InvalidScopeRequestTtl => {
+                formatter.write_str("scope request TTL must be between 1 and 86400 seconds")
+            }
         }
     }
 }
@@ -170,6 +183,7 @@ mod tests {
             acceptance_criteria: vec!["Progress is validated".to_owned()],
             allowed_tools: vec!["tasks.get".to_owned()],
             expires_at_unix: 200,
+            scope_request_ttl_seconds: 3600,
         }
     }
 

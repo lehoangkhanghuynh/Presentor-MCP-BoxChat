@@ -87,6 +87,29 @@ impl Orchestrator {
         &self.store
     }
 
+    pub fn scope_extension_notification_chat(&self) -> i64 {
+        self.config.director_chat_id
+    }
+
+    pub async fn pending_scope_extension_notifications(
+        &self,
+    ) -> Result<Vec<ScopeExtensionRequestRecord>, StoreError> {
+        let now_unix = current_unix_time().map_err(StoreError::Io)?;
+        self.store
+            .pending_scope_extension_notifications(now_unix)
+            .await
+    }
+
+    pub async fn mark_scope_extension_notification_sent(
+        &self,
+        request_id: &str,
+    ) -> Result<bool, StoreError> {
+        let now_unix = current_unix_time().map_err(StoreError::Io)?;
+        self.store
+            .mark_scope_extension_notification_sent(request_id, now_unix)
+            .await
+    }
+
     pub async fn handle_message(&self, message: &IncomingTelegramMessage) -> Option<OutboundReply> {
         let now_unix = current_unix_time().unwrap_or(0);
         match BotGateway::authorize_and_parse(&self.config, message) {
@@ -395,6 +418,7 @@ impl Orchestrator {
                 acceptance_criteria: summary.task.acceptance_criteria.clone(),
                 allowed_tools: summary.allowed_tools.clone(),
                 expires_at_unix: summary.expires_at_unix,
+                scope_request_ttl_seconds: self.config.scope_request_ttl_seconds,
             };
             match write_task_context_file(dir, &context) {
                 Ok(()) => format!("\nContext file written for task {}.", summary.task.task_id),

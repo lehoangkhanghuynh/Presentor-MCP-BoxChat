@@ -14,8 +14,9 @@ use tokio_rusqlite::{
 
 use crate::context::{TaskContext, TaskStatus};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const SCHEMA_V2_VERSION: i64 = 2;
+const SCHEMA_V3_VERSION: i64 = 3;
 
 /// Tenant that owns all rows created before multi-tenant support (schema v3).
 pub const DEFAULT_TENANT_ID: &str = "default";
@@ -214,9 +215,15 @@ impl TaskStore {
                 .await
                 .map_err(StoreError::Database)?;
         }
-        if schema_version < SCHEMA_VERSION {
+        if schema_version < SCHEMA_V3_VERSION {
             connection
                 .call(migrate_v2_to_v3)
+                .await
+                .map_err(StoreError::Database)?;
+        }
+        if schema_version < SCHEMA_VERSION {
+            connection
+                .call(migrate_v3_to_v4)
                 .await
                 .map_err(StoreError::Database)?;
         }
@@ -943,6 +950,52 @@ impl TaskStore {
                 let record = query_scope_request(&transaction, &tenant_id, &request_id)?;
                 transaction.commit()?;
                 Ok(record)
+            })
+            .await
+            .map_err(StoreError::Database)
+    }
+
+    pub async fn pending_scope_extension_notifications(
+        &self,
+        now_unix: u64,
+    ) -> Result<Vec<ScopeExtensionRequestRecord>, StoreError> {
+        let now_unix = to_sqlite_timestamp(now_unix)?;
+        let tenant_id = self.tenant_id.to_string();
+        self.connection
+            .call(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT request_id FROM scope_extension_requests WHERE tenant_id = ?1 AND status = 'pending' AND expires_at_unix > ?2 AND director_notified_at_unix IS NULL ORDER BY requested_at_unix ASC LIMIT 500",
+                )?;
+                let ids = statement
+                    .query_map(params![tenant_id, now_unix], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                ids.iter()
+                    .map(|id| {
+                        query_scope_request(connection, &tenant_id, id)?.ok_or(
+                            rusqlite::Error::QueryReturnedNoRows,
+                        )
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(StoreError::Database)
+    }
+
+    pub async fn mark_scope_extension_notification_sent(
+        &self,
+        request_id: &str,
+        now_unix: u64,
+    ) -> Result<bool, StoreError> {
+        let request_id = request_id.to_owned();
+        let tenant_id = self.tenant_id.to_string();
+        let now_unix = to_sqlite_timestamp(now_unix)?;
+        self.connection
+            .call(move |connection| {
+                let changed = connection.execute(
+                    "UPDATE scope_extension_requests SET director_notified_at_unix = ?1 WHERE request_id = ?2 AND tenant_id = ?3 AND status = 'pending' AND director_notified_at_unix IS NULL",
+                    params![now_unix, request_id, tenant_id],
+                )?;
+                Ok(changed == 1)
             })
             .await
             .map_err(StoreError::Database)
@@ -1756,9 +1809,19 @@ fn migrate_v2_to_v3(connection: &mut rusqlite::Connection) -> rusqlite::Result<(
         CREATE INDEX IF NOT EXISTS idx_audit_events_tenant_time
             ON audit_events(tenant_id, created_at_unix DESC, id DESC);
 
-        PRAGMA user_version = {SCHEMA_VERSION};
+        PRAGMA user_version = {SCHEMA_V3_VERSION};
         COMMIT;
         "#
+    ));
+    if result.is_err() {
+        let _ = connection.execute_batch("ROLLBACK");
+    }
+    result
+}
+
+fn migrate_v3_to_v4(connection: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+    let result = connection.execute_batch(&format!(
+        "BEGIN IMMEDIATE; ALTER TABLE scope_extension_requests ADD COLUMN director_notified_at_unix INTEGER; PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ));
     if result.is_err() {
         let _ = connection.execute_batch("ROLLBACK");
@@ -2066,6 +2129,7 @@ mod tests {
             acceptance_criteria: vec!["Progress survives a restart.".to_owned()],
             allowed_tools: vec!["tasks.get".to_owned(), "tasks.report_progress".to_owned()],
             expires_at_unix: u64::MAX,
+            scope_request_ttl_seconds: 3_600,
         }
     }
 

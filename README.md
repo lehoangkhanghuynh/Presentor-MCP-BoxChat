@@ -6,8 +6,9 @@ interface for software agents working on company code repositories.
 > **Project status:** Two Rust binaries exist today.
 >
 > - **MCP stdio server** (`presentor_mcp_boxchat`): task-scoped MCP server with
->   `tasks.get` and `tasks.report_progress`, SQLite persistence, and
->   enforcement of director-approved scope grants.
+>   `tasks.get`, `tasks.report_progress`, and
+>   `permissions.request_scope_extension`, SQLite persistence, and enforcement
+>   of director-approved scope grants.
 > - **Telegram bot and orchestrator** (`orchestrator`): long-polling bot with
 >   chat/user/role checks, task creation, status, report, cancel, director
 >   approve/reject of scope extensions, an optional Gemini-backed `/ask` BA
@@ -15,10 +16,11 @@ interface for software agents working on company code repositories.
 >
 > Not implemented yet: the agent runner (nothing launches an agent or the MCP
 > server for a task automatically), isolated workspaces, the remaining MCP
-> tools (`repositories.*`, `checks.*`, `permissions.request_scope_extension`),
-> GitHub/CI adapters, and automatic Telegram notification of progress or
-> scope-extension requests. The SQLite store is tenant-aware (schema v3: every
-> row has a `tenant_id`, and a tenant-scoped store handle limits all reads,
+> tools (`repositories.*`, `checks.*`), GitHub/CI adapters, and automatic
+> Telegram notification of task progress or state changes. Scope-extension
+> requests are sent to the configured director group. The SQLite store is
+> tenant-aware (schema v4: every row has a `tenant_id`, and a tenant-scoped
+> store handle limits all reads,
 > writes, and quotas to one tenant), but the bot configuration, gateway, and MCP
 > server still run as a single `default` tenant. This is a prototype, not a
 > production service.
@@ -117,7 +119,7 @@ Tool surface:
 | `repositories.create_pull_request` | Publish the task branch for human review. | Explicit task-scoped write | Planned |
 | `checks.run` | Run an allowlisted validation in the isolated workspace. | Restricted execution | Planned |
 | `checks.get_result` | Read the result of a previously started check. | Read | Planned |
-| `permissions.request_scope_extension` | Ask the director to extend this task's scope. It does not grant access. | Request only | Planned |
+| `permissions.request_scope_extension` | Ask the director to extend this task's scope. It does not grant access. | Request only | Implemented; Telegram prompt |
 
 These are logical tool names, not a stable API. Final names, schemas, and
 implementation should be versioned with the MCP server. Avoid a generic shell
@@ -133,11 +135,11 @@ that the tool is either in the context's `allowed_tools` or covered by an
 active, unrevoked, unexpired scope grant in SQLite. Errors are explicit; no
 success-shaped fallbacks.
 
-The scope-extension flow is partly built: the database tables, the director's
-`/approve` and `/reject` commands, grant expiry, revocation on `/cancel`, and
-grant enforcement in the MCP server work. What is missing is the agent-facing
-`permissions.request_scope_extension` tool and the automatic Telegram prompt
-that would announce a pending request to the director.
+The scope-extension flow is implemented: the database tables, task-scoped
+request tool, persistent pending-notification queue, director prompt, `/approve`
+and `/reject` commands, grant expiry, revocation on `/cancel`, and grant
+enforcement in the MCP server work. A request stays pending and grants no
+access until the configured director approves it.
 
 ## Telegram commands
 
@@ -372,7 +374,7 @@ The recommended cap for this project is **20 GiB**, and agents must keep at
 least **5 GiB** free before building or pulling. Compose cannot enforce the
 total Docker Desktop disk cap.
 
-Both binaries store state in SQLite (schema version 3). The database file is
+Both binaries store state in SQLite (schema version 4). The database file is
 capped at 128 MiB. Per tenant, it holds at most 500 task records, 500 progress
 reports, 500 scope extension requests, and 1,000 audit events. `ready_for_review` tasks are
 removed after 90 days; other task states are retained. The progress tool does
@@ -389,13 +391,10 @@ does not impose a total volume quota.
 
 1. Add the agent runner: provision a per-task context, start one MCP server
    process per task, and use isolated workspaces and branches.
-2. Implement `permissions.request_scope_extension` and send the director's
-   approval prompt to Telegram automatically; add Telegram notification of task
-   state changes.
-3. Implement safe repository reads, change listing, and allowlisted checks
+2. Implement safe repository reads, change listing, and allowlisted checks
    (`repositories.read_file`, `repositories.list_changes`, `checks.run`,
    `checks.get_result`).
-4. Add the GitHub adapter for task branches and pull requests.
-5. Extend audit coverage to MCP tool calls, and add deployment, cancellation,
+3. Add the GitHub adapter for task branches and pull requests.
+4. Extend audit coverage to MCP tool calls, and add deployment, cancellation,
    failure, and security integration tests before enabling any additional write
    actions.

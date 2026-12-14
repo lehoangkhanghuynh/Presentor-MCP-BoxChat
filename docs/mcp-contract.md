@@ -2,14 +2,14 @@
 
 **Status:** Initial design  
 **Scope:** First version of the MCP interface owned by this project  
-**Implementation:** Rust stdio prototype. `tasks.get` and
-`tasks.report_progress` are implemented with bounded SQLite persistence, and the
-server enforces approved scope grants stored in SQLite. The Telegram
-orchestrator that creates tasks, context files, and grants also exists (see
-`README.md`). The remaining tools, including
-`permissions.request_scope_extension`, are not implemented.
+**Implementation:** Rust stdio prototype. `tasks.get`,
+`tasks.report_progress`, and `permissions.request_scope_extension` are
+implemented with bounded SQLite persistence. The server enforces approved scope
+grants. The Telegram orchestrator creates tasks and context files, processes
+director decisions, and delivers pending scope-extension prompts (see
+`README.md`).
 
-**Tenancy:** the SQLite schema (v3) tags every row with a `tenant_id` and the
+**Tenancy:** the SQLite schema (v4) tags every row with a `tenant_id` and the
 store enforces it, so a session can only read or change its own tenant's tasks,
 progress, scope requests, and grants. The task context does not carry a tenant
 yet; until it does, the MCP server runs as the `default` tenant.
@@ -278,11 +278,14 @@ for review but cannot merge it.
 
 ### `permissions.request_scope_extension`
 
-**Status: not implemented as an MCP tool.** The orchestrator has a
-library-level `submit_scope_extension_request` that validates a request and
-stores it as `pending`, and a formatter for the director's prompt, but no MCP
-tool calls them and nothing sends the prompt to Telegram yet. The director can
-already `/approve` or `/reject` a pending request by ID.
+**Status: implemented.** The MCP tool validates a task-bound request and stores
+it as `pending`. The Telegram orchestrator reads pending notifications from
+SQLite, sends the formatted prompt to the configured director group, and marks
+successful deliveries so they are not repeatedly sent after restart. A failed
+Telegram send remains pending for retry. If the process stops after Telegram
+accepts a message but before SQLite records delivery, the prompt may be sent
+again after restart. The director can `/approve` or `/reject` the exact request
+by ID.
 
 Ask the orchestrator to request additional, task-bound permissions from the
 configured director. This tool creates a pending approval request; it does not
@@ -328,8 +331,8 @@ The director may authorize an agent to go beyond the task's original scope by
 approving a specific scope-extension request in Telegram with
 `/approve <request-id> [tools=tool1,tool2]` (or `/reject <request-id> [reason]`).
 The approval path, grant storage, expiry, and enforcement in the MCP server are
-implemented; only the agent-side request tool and the automatic prompt are
-missing. A valid approval must meet all of these conditions:
+implemented, including the agent-side request tool and Telegram prompt. A valid
+approval must meet all of these conditions:
 
 1. The bot verifies both the configured Telegram group ID and the sender's
    configured director user ID. Being a group administrator or member alone
