@@ -8,6 +8,7 @@ use std::{
     },
     time::SystemTime,
 };
+use tokio::process::Command;
 
 use rmcp::{
     ServerHandler, handler::server::wrapper::Parameters, model::CallToolResult, tool, tool_handler,
@@ -27,13 +28,13 @@ const MAX_BLOCKER_LENGTH: usize = 1_000;
 const SCOPE_REQUEST_TOOL: &str = "permissions.request_scope_extension";
 const MAX_SCOPE_REASON_LENGTH: usize = 1_000;
 const REPOSITORY_READ_TOOL: &str = "repositories.read_file";
+const PUSH_REQUEST_TOOL: &str = "repositories.request_push";
 const MAX_REPOSITORY_FILE_BYTES: usize = 64 * 1024;
 const SUPPORTED_SCOPE_TOOLS: &[&str] = &[
     "tasks.get",
     "tasks.report_progress",
     "repositories.read_file",
     "repositories.list_changes",
-    "repositories.create_pull_request",
     "checks.run",
     "checks.get_result",
 ];
@@ -316,6 +317,140 @@ impl TaskServer {
             }
         }
     }
+
+    #[tool(
+        name = "repositories.request_push",
+        description = "Request director approval to push the clean, committed task branch and open a draft pull request. This tool never pushes code itself."
+    )]
+    async fn request_push(
+        &self,
+        Parameters(input): Parameters<PushRequestInput>,
+    ) -> CallToolResult {
+        let snapshot = match self.authorize_tool(PUSH_REQUEST_TOOL).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => return error,
+        };
+        if snapshot.task.status != "ready_for_review" {
+            return tool_error(
+                "TASK_NOT_READY",
+                "Report ready_for_review before requesting a push.",
+            );
+        }
+        if let Err(message) = input.validate() {
+            return tool_error("INVALID_ARGUMENT", message);
+        }
+        let Some(workspace_root) = self.context.workspace_root.as_deref() else {
+            return tool_error("WORKSPACE_UNAVAILABLE", "No task worktree is configured.");
+        };
+        let workspace_root = match std::fs::canonicalize(workspace_root) {
+            Ok(path) if path.is_dir() => path,
+            _ => return tool_error("WORKSPACE_UNAVAILABLE", "The task worktree is unavailable."),
+        };
+        let branch = match git_workspace_value(&workspace_root, &["branch", "--show-current"]).await
+        {
+            Ok(value) => value,
+            Err(_) => {
+                return tool_error("WORKSPACE_UNAVAILABLE", "Could not verify the task branch.");
+            }
+        };
+        if branch != self.context.branch {
+            return tool_error(
+                "BRANCH_MISMATCH",
+                "The worktree is not on the task's assigned branch.",
+            );
+        }
+        let status = match git_workspace_value(
+            &workspace_root,
+            &["status", "--porcelain", "--untracked-files=all"],
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(_) => {
+                return tool_error(
+                    "WORKSPACE_UNAVAILABLE",
+                    "Could not inspect the task worktree.",
+                );
+            }
+        };
+        if !status.is_empty() {
+            return tool_error(
+                "WORKTREE_NOT_CLEAN",
+                "Commit all intended changes and remove or ignore unintended files before requesting a push.",
+            );
+        }
+        let head_sha = match git_workspace_value(&workspace_root, &["rev-parse", "HEAD"]).await {
+            Ok(value) => value,
+            Err(_) => {
+                return tool_error("COMMIT_UNAVAILABLE", "Could not identify the task commit.");
+            }
+        };
+        let base_sha = match git_workspace_value(&workspace_root, &["rev-parse", "HEAD^"]).await {
+            Ok(value) => value,
+            Err(_) => {
+                return tool_error(
+                    "COMMIT_UNAVAILABLE",
+                    "The task branch must contain a commit based on its starting revision.",
+                );
+            }
+        };
+        if !valid_git_sha(&head_sha) || !valid_git_sha(&base_sha) {
+            return tool_error("COMMIT_UNAVAILABLE", "Git returned an invalid commit ID.");
+        }
+        let changed_files =
+            match git_workspace_value(&workspace_root, &["diff", "--name-only", "HEAD^", "HEAD"])
+                .await
+            {
+                Ok(value) => value,
+                Err(_) => {
+                    return tool_error("COMMIT_UNAVAILABLE", "Could not inspect the task commit.");
+                }
+            };
+        if changed_files.is_empty() {
+            return tool_error(
+                "EMPTY_COMMIT",
+                "The task commit contains no changes to publish.",
+            );
+        }
+        let now_unix = match SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs(),
+            Err(_) => return tool_error("INTERNAL_ERROR", "System clock could not be validated."),
+        };
+        let request_id = push_request_id(
+            now_unix,
+            self.request_sequence.fetch_add(1, Ordering::Relaxed),
+        );
+        let request = crate::storage::NewPushRequest {
+            request_id: request_id.clone(),
+            task_id: self.context.task_id.clone(),
+            agent_id: self.context.agent_id.clone(),
+            repository_id: snapshot.task.repository_id,
+            branch,
+            head_sha,
+            base_sha,
+            title: input.title,
+            body: input.body,
+            expires_at_unix: now_unix.saturating_add(self.context.scope_request_ttl_seconds),
+            correlation_id: format!("corr-{request_id}"),
+        };
+        match self.store.create_push_request(request, now_unix).await {
+            Ok(record) => CallToolResult::structured(json!({
+                "request_id": record.request_id,
+                "task_id": record.task_id,
+                "repository_id": record.repository_id,
+                "branch": record.branch,
+                "head_sha": record.head_sha,
+                "base_sha": record.base_sha,
+                "status": record.status,
+                "expires_at_unix": record.expires_at_unix,
+                "message": "Push request is pending director approval. No GitHub write has happened."
+            })),
+            Err(error) => {
+                eprintln!("Could not persist push request: {error}");
+                tool_error("STORAGE_ERROR", "Could not persist the push request.")
+            }
+        }
+    }
 }
 
 #[tool_handler(
@@ -368,7 +503,7 @@ impl TaskServer {
             ));
         }
 
-        if tool_name == SCOPE_REQUEST_TOOL {
+        if tool_name == SCOPE_REQUEST_TOOL || tool_name == PUSH_REQUEST_TOOL {
             return Ok(snapshot);
         }
 
@@ -409,6 +544,46 @@ pub enum ProgressStatus {
 pub struct ReadFileInput {
     /// Normalized path relative to the isolated task workspace.
     pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushRequestInput {
+    /// Draft pull request title.
+    pub title: String,
+    /// Summary and validation notes shown to the director and in the draft PR.
+    pub body: String,
+}
+
+impl PushRequestInput {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.title.trim().is_empty() || self.title.chars().count() > 200 {
+            return Err("title must be 1..=200 characters");
+        }
+        if self.body.trim().is_empty() || self.body.chars().count() > 5_000 {
+            return Err("body must be 1..=5,000 characters");
+        }
+        Ok(())
+    }
+}
+
+async fn git_workspace_value(workspace: &Path, args: &[&str]) -> Result<String, ()> {
+    let output = Command::new("git")
+        .current_dir(workspace)
+        .args(args)
+        .output()
+        .await
+        .map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    String::from_utf8(output.stdout)
+        .map(|value| value.trim().to_owned())
+        .map_err(|_| ())
+}
+
+fn valid_git_sha(sha: &str) -> bool {
+    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn validate_repository_path(path: &str) -> Result<(), &'static str> {
@@ -511,6 +686,10 @@ impl ScopeExtensionInput {
 
 fn scope_request_id(now_unix: u64, sequence: u64) -> String {
     format!("req-{now_unix}-{}-{sequence}", std::process::id())
+}
+
+fn push_request_id(now_unix: u64, sequence: u64) -> String {
+    format!("push-{now_unix}-{}-{sequence}", std::process::id())
 }
 
 impl ProgressInput {

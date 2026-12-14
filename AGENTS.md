@@ -27,8 +27,9 @@ Start with [`README.md`](README.md) ("Source layout" and "Project status"). The
 MCP server (`src/main.rs`, `src/server.rs`) and the Telegram bot/orchestrator
 (`src/bin/orchestrator.rs`, `src/gateway.rs`, `src/orchestrator.rs`) are
 separate binaries sharing the SQLite store in `src/storage.rs`. The tool
-contract is in [`docs/mcp-contract.md`](docs/mcp-contract.md). Planned features
-(agent runner, repository/check tools, GitHub adapter) are not implemented;
+contract is in [`docs/mcp-contract.md`](docs/mcp-contract.md). The agent runner
+and task branch push/draft PR adapter are implemented. Repository/check tools,
+dependency scheduling, result synthesis, and automatic merge remain planned;
 do not describe them as working.
 
 ## Telegram/MCP system work
@@ -37,7 +38,7 @@ do not describe them as working.
   approvals.
 - Validate both the configured chat and the sender's role before acting on a
   command. Only the configured director in the director group may approve or
-  reject scope extensions.
+  reject scope extensions and task branch push requests.
 - Use task-specific isolation and least-privilege tool access.
 - Require a specific human approval for consequential actions; a task request
   alone is not approval to merge or deploy.

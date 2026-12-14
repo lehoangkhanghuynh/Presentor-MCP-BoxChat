@@ -14,12 +14,13 @@ use crate::{
     bot_config::BotConfig,
     context::{TaskContext, TaskStatus},
     gateway::{AuthorizedCommand, BotCommand, BotGateway, GatewayError, IncomingTelegramMessage},
+    github::GitHubAdapter,
     repo_context::build_repo_snapshot,
     runner::CodexTaskRunner,
     storage::{
-        CancelTaskOutcome, NewAuditEvent, NewOrchestratedTask, NewScopeExtensionRequest,
-        OrchestratedTaskSummary, ResourceConstraints, ScopeExtensionRequestRecord, StoreError,
-        TaskStore,
+        CancelTaskOutcome, NewAuditEvent, NewOrchestratedTask, NewProject,
+        NewScopeExtensionRequest, OrchestratedTaskSummary, PushRequestDecision, PushRequestRecord,
+        ResourceConstraints, ScopeExtensionRequestRecord, StoreError, TaskStore,
     },
 };
 
@@ -28,7 +29,6 @@ const SUPPORTED_EXTENSION_TOOLS: &[&str] = &[
     "tasks.report_progress",
     "repositories.read_file",
     "repositories.list_changes",
-    "repositories.create_pull_request",
     "checks.run",
     "checks.get_result",
 ];
@@ -62,6 +62,7 @@ pub struct Orchestrator {
     ba_agent: Option<Arc<dyn BaAgent>>,
     ask_last_seen: Mutex<HashMap<i64, u64>>,
     runner: Option<Arc<CodexTaskRunner>>,
+    github: Option<Arc<GitHubAdapter>>,
 }
 
 impl Orchestrator {
@@ -79,7 +80,13 @@ impl Orchestrator {
             ba_agent: None,
             ask_last_seen: Mutex::new(HashMap::new()),
             runner,
+            github: None,
         })
+    }
+
+    pub fn with_github_adapter(mut self, github: Arc<GitHubAdapter>) -> Self {
+        self.github = Some(github);
+        self
     }
 
     pub fn with_ba_agent(mut self, ba_agent: Arc<dyn BaAgent>) -> Self {
@@ -116,6 +123,62 @@ impl Orchestrator {
         self.store
             .mark_scope_extension_notification_sent(request_id, now_unix)
             .await
+    }
+
+    pub async fn pending_push_request_notifications(
+        &self,
+    ) -> Result<Vec<PushRequestRecord>, StoreError> {
+        let now_unix = current_unix_time().map_err(StoreError::Io)?;
+        self.store
+            .pending_push_request_notifications(now_unix)
+            .await
+    }
+
+    pub async fn mark_push_request_notification_sent(
+        &self,
+        request_id: &str,
+    ) -> Result<bool, StoreError> {
+        let now_unix = current_unix_time().map_err(StoreError::Io)?;
+        self.store
+            .mark_push_request_notification_sent(request_id, now_unix)
+            .await
+    }
+
+    pub fn push_request_notification_chat(&self) -> i64 {
+        self.config.director_chat_id
+    }
+
+    pub fn format_push_request_prompt(request: &PushRequestRecord) -> String {
+        let summary = request.body.chars().take(800).collect::<String>();
+        let summary = if request.body.chars().count() > 800 {
+            format!("{summary}...")
+        } else {
+            summary
+        };
+        format!(
+            "GitHub push approval requested\n\
+             Request ID: {}\n\
+             Task: {}\n\
+             Repository: {}\n\
+             Branch: {}\n\
+             Commit: {}\n\
+             Base commit: {}\n\
+             Draft PR title: {}\n\
+             Summary: {}\n\
+             Expires (unix): {}\n\
+             Approve with /push approve {} or reject with /push reject {} [reason].",
+            request.request_id,
+            request.task_id,
+            request.repository_id,
+            request.branch,
+            request.head_sha,
+            request.base_sha,
+            request.title,
+            summary,
+            request.expires_at_unix,
+            request.request_id,
+            request.request_id,
+        )
     }
 
     pub async fn handle_message(&self, message: &IncomingTelegramMessage) -> Option<OutboundReply> {
@@ -280,14 +343,49 @@ impl Orchestrator {
         let reply_text = match authorized.command {
             BotCommand::Help => self.format_help(authorized.actor_role),
             BotCommand::CreateTask {
+                project_id,
                 repository_id,
                 description,
             } => {
                 self.handle_create_task(
                     authorized.chat_id,
                     authorized.actor_user_id,
+                    project_id,
                     repository_id,
                     description,
+                    now_unix,
+                )
+                .await
+            }
+            BotCommand::CreateProject {
+                repository_id,
+                name,
+                goal,
+            } => {
+                self.handle_create_project(
+                    authorized.chat_id,
+                    authorized.actor_user_id,
+                    repository_id,
+                    name,
+                    goal,
+                    now_unix,
+                )
+                .await
+            }
+            BotCommand::ProjectStatus { project_id } => {
+                self.handle_project_status(&project_id).await
+            }
+            BotCommand::PushDecision {
+                request_id,
+                approve,
+                reason,
+            } => {
+                self.handle_push_decision(
+                    authorized.chat_id,
+                    authorized.actor_user_id,
+                    &request_id,
+                    approve,
+                    reason,
                     now_unix,
                 )
                 .await
@@ -349,8 +447,12 @@ impl Orchestrator {
              Commands:\n\
              /ask [question] (or /ba, /explain) — Ask the BA Agent about repo progress & plans\n\
              /status [task-id] — View task status and ownership\n\
+             /project create [repo=<repository_id>] <name> | <goal> — Create a project\n\
+             /project status <project-id> — View project and work item status\n\
+             /push approve <request-id> — Approve this exact task branch push (director only)\n\
+             /push reject <request-id> [reason] — Reject a push request (director only)\n\
              /report [task-id] — Request progress/completion summary\n\
-             /task [repo=<repository_id>] <description> — Create a task (requester)\n\
+             /task [project=<project-id>] [repo=<repository_id>] <description> — Create a work item (requester)\n\
              /cancel <task-id> — Cancel an active task and revoke grants (requester)\n\
              /approve <request-id> [tools=t1,t2] — Director approval in director group\n\
              /reject <request-id> [reason] — Director rejection in director group"
@@ -361,12 +463,27 @@ impl Orchestrator {
         &self,
         chat_id: i64,
         actor_user_id: i64,
+        project_id: Option<String>,
         repository_id: Option<String>,
         description: String,
         now_unix: u64,
     ) -> String {
-        let repository_id =
-            repository_id.unwrap_or_else(|| self.config.default_repository_id.clone());
+        let project = match project_id.as_deref() {
+            Some(project_id) => match self.store.project_snapshot(project_id).await {
+                Ok(Some(project)) => Some(project),
+                Ok(None) => return format!("Project '{project_id}' was not found."),
+                Err(error) => return format!("Could not read project: {error}"),
+            },
+            None => None,
+        };
+        let repository_id = repository_id
+            .or_else(|| project.as_ref().map(|p| p.project.repository_id.clone()))
+            .unwrap_or_else(|| self.config.default_repository_id.clone());
+        if let Some(project) = &project
+            && project.project.repository_id != repository_id
+        {
+            return "Task rejected: repository must match the project's repository.".to_owned();
+        }
         if !self.config.is_repository_allowed(&repository_id) {
             return format!(
                 "Task rejected: repository '{repository_id}' is not in allowed_repositories."
@@ -381,6 +498,13 @@ impl Orchestrator {
         let workspace_id = format!("ws-{task_id}");
         let branch = format!("agent/{task_id}");
         let title = summarize_title(&description);
+        let task_description = match &project {
+            Some(project) => format!(
+                "Project: {} ({})\nProject goal: {}\n\nWork item: {}",
+                project.project.name, project.project.project_id, project.project.goal, description
+            ),
+            None => description,
+        };
         let expires_at_unix = now_unix.saturating_add(self.config.task_ttl_seconds);
         let agent_id = self.config.default_agent_id.clone();
         let allowed_tools = self.config.default_allowed_tools.clone();
@@ -396,8 +520,9 @@ impl Orchestrator {
                     task_id: task_id.clone(),
                     agent_id: agent_id.clone(),
                     title: title.clone(),
-                    description: description.clone(),
+                    description: task_description.clone(),
                     repository_id: repository_id.clone(),
+                    project_id: project_id.clone(),
                     workspace_id: workspace_id.clone(),
                     branch: branch.clone(),
                     acceptance_criteria: acceptance_criteria.clone(),
@@ -469,6 +594,217 @@ impl Orchestrator {
             summary.expires_at_unix,
             context_note,
         )
+    }
+
+    async fn handle_create_project(
+        &self,
+        chat_id: i64,
+        actor_user_id: i64,
+        repository_id: Option<String>,
+        name: String,
+        goal: String,
+        now_unix: u64,
+    ) -> String {
+        let repository_id =
+            repository_id.unwrap_or_else(|| self.config.default_repository_id.clone());
+        if !self.config.is_repository_allowed(&repository_id) {
+            return format!(
+                "Project rejected: repository '{repository_id}' is not in allowed_repositories."
+            );
+        }
+        if self.runner.is_some() && repository_id != self.config.default_repository_id {
+            return "Project rejected: the configured agent runner maps only the default repository to a local checkout.".to_owned();
+        }
+        let project_id = self.next_id("project", now_unix);
+        let actor_role = self
+            .config
+            .role_label(chat_id, actor_user_id)
+            .unwrap_or("unknown")
+            .to_owned();
+        match self
+            .store
+            .create_project(
+                NewProject {
+                    project_id: project_id.clone(),
+                    repository_id: repository_id.clone(),
+                    name: name.clone(),
+                    goal,
+                    created_by_user_id: actor_user_id,
+                    actor_role,
+                    requested_chat_id: chat_id,
+                    correlation_id: self.next_id("corr", now_unix),
+                },
+                now_unix,
+            )
+            .await
+        {
+            Ok(()) => format!(
+                "Project created\nProject ID: {project_id}\nName: {name}\nRepository: {repository_id}\nAdd work items with /task project={project_id} <description>\nView progress with /project status {project_id}"
+            ),
+            Err(error) => format!("Could not create project: {error}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_push_decision(
+        &self,
+        chat_id: i64,
+        actor_user_id: i64,
+        request_id: &str,
+        approve: bool,
+        reason: Option<String>,
+        now_unix: u64,
+    ) -> String {
+        if !self.config.is_director(chat_id, actor_user_id) {
+            return "Push approval denied: only the configured director in the director group may decide this request.".to_owned();
+        }
+        let request = match self
+            .store
+            .decide_push_request(PushRequestDecision {
+                request_id: request_id.to_owned(),
+                approve,
+                director_user_id: actor_user_id,
+                director_chat_id: chat_id,
+                decision_note: reason.clone(),
+                correlation_id: self.next_id("corr", now_unix),
+                now_unix,
+            })
+            .await
+        {
+            Ok(request) => request,
+            Err(error) => return format!("Could not decide push request '{request_id}': {error}"),
+        };
+        if !approve {
+            let reason = reason
+                .filter(|reason| !reason.trim().is_empty())
+                .map(|reason| format!(". Reason: {reason}"))
+                .unwrap_or_default();
+            return format!("Push request {} rejected{reason}.", request.request_id);
+        }
+        if request.status == "completed" {
+            return format!(
+                "Push already completed for request {}. Pull request: {}",
+                request.request_id,
+                request
+                    .pull_request_url
+                    .as_deref()
+                    .unwrap_or("URL unavailable")
+            );
+        }
+        let Some(github) = &self.github else {
+            return format!(
+                "Approval recorded for request {}. Push is waiting because GitHub integration is disabled; configure GITHUB_TOKEN and retry /push approve {}.",
+                request.request_id, request.request_id
+            );
+        };
+        let Some(runner) = &self.runner else {
+            return format!(
+                "Approval recorded for request {}. Push is waiting because no trusted task worktree is available.",
+                request.request_id
+            );
+        };
+        let worktree = match runner.workspace_for_task(&request.task_id).await {
+            Ok(worktree) => worktree,
+            Err(_) => {
+                return format!(
+                    "Approval is recorded, but task worktree {} is unavailable. The request remains approved and can be retried after the worktree is restored.",
+                    request.task_id
+                );
+            }
+        };
+        let pull_request_url = match github
+            .push_and_open_pull_request(&crate::github::ApprovedPush {
+                repository_id: request.repository_id.clone(),
+                worktree,
+                branch: request.branch.clone(),
+                head_sha: request.head_sha.clone(),
+                base_sha: request.base_sha.clone(),
+                title: request.title.clone(),
+                body: request.body.clone(),
+            })
+            .await
+        {
+            Ok(url) => url,
+            Err(error) => {
+                return format!(
+                    "Push was approved but GitHub could not complete request {}: {error}. The approval remains bound to commit {} and can be retried with /push approve {}.",
+                    request.request_id, request.head_sha, request.request_id
+                );
+            }
+        };
+        if let Err(error) = self
+            .store
+            .complete_push_request(&request.request_id, &pull_request_url, now_unix)
+            .await
+        {
+            return format!(
+                "Branch was pushed and the draft pull request was opened at {pull_request_url}, but the completion record could not be saved: {error}."
+            );
+        }
+        format!(
+            "Approved task branch was pushed and a draft pull request was opened: {pull_request_url}\nThe configured director must review and merge it on GitHub."
+        )
+    }
+
+    async fn handle_project_status(&self, project_id: &str) -> String {
+        let snapshot = match self.store.project_snapshot(project_id).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return format!("Project '{project_id}' was not found."),
+            Err(error) => return format!("Could not read project status: {error}"),
+        };
+        let items = &snapshot.work_items;
+        let status = if items.is_empty() {
+            "planning"
+        } else if items
+            .iter()
+            .any(|item| matches!(item.status.as_str(), "blocked" | "failed" | "cancelled"))
+        {
+            "needs_attention"
+        } else if items.iter().all(|item| item.status == "completed") {
+            "completed"
+        } else if items
+            .iter()
+            .all(|item| matches!(item.status.as_str(), "completed" | "ready_for_review"))
+        {
+            "ready_for_review"
+        } else {
+            "in_progress"
+        };
+        let mut lines = vec![
+            format!(
+                "Project: {} ({})",
+                snapshot.project.name, snapshot.project.project_id
+            ),
+            format!(
+                "Status: {status} | Repository: {}",
+                snapshot.project.repository_id
+            ),
+            format!(
+                "Goal: {}{}",
+                snapshot.project.goal.chars().take(500).collect::<String>(),
+                if snapshot.project.goal.chars().count() > 500 {
+                    "..."
+                } else {
+                    ""
+                }
+            ),
+            format!("Work items: {}", items.len()),
+        ];
+        for item in items.iter().take(8) {
+            let progress = item
+                .latest_progress
+                .as_ref()
+                .map(|p| format!(" | {}", p.message.chars().take(100).collect::<String>()))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- {} | {} | {} | {}{}",
+                item.task_id, item.status, item.title, item.branch, progress
+            ));
+        }
+        if items.len() > 8 {
+            lines.push(format!("... and {} more work items", items.len() - 8));
+        }
+        lines.join("\n")
     }
 
     async fn handle_status(&self, task_id: Option<String>) -> String {

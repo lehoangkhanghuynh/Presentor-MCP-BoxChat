@@ -257,6 +257,36 @@ impl<A: TelegramApi> TelegramBotRunner<A> {
             Err(error) => eprintln!("Could not load pending scope request notifications: {error}"),
         }
 
+        match self.orchestrator.pending_push_request_notifications().await {
+            Ok(requests) => {
+                for request in requests {
+                    let reply = OutboundReply {
+                        chat_id: self.orchestrator.push_request_notification_chat(),
+                        reply_to_message_id: None,
+                        text: Orchestrator::format_push_request_prompt(&request),
+                    };
+                    match self.api.send_message(&reply).await {
+                        Ok(()) => {
+                            if let Err(error) = self
+                                .orchestrator
+                                .mark_push_request_notification_sent(&request.request_id)
+                                .await
+                            {
+                                eprintln!(
+                                    "Could not mark push request notification as sent: {error}"
+                                );
+                            }
+                        }
+                        Err(error) => eprintln!(
+                            "Failed to deliver push request {} to director chat: {error}",
+                            request.request_id
+                        ),
+                    }
+                }
+            }
+            Err(error) => eprintln!("Could not load pending push request notifications: {error}"),
+        }
+
         Ok(count)
     }
 
